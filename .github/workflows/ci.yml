@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Type-check
+        run: npm run typecheck
+
+      - name: Unit + integration tests
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      # E2E tests need real browser binaries. They're not installed by
+      # default in this job to keep CI fast - uncomment to run them here,
+      # or run `npm run test:e2e` locally after `npx playwright install`.
+      # - name: Install Playwright browsers
+      #   run: npx playwright install --with-deps chromium
+      # - name: E2E tests
+      #   run: npm run test:e2e
