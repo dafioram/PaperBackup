@@ -12,7 +12,7 @@
 // relying on this for anything irreplaceable.
 
 import type { DensityProfile, PageSizeMm, EncodePlan } from "./types";
-import { qrByteCapacity } from "./qrCapacity";
+import { qrByteCapacity, qrModuleCount } from "./qrCapacity";
 import { TILE_HEADER_BYTES } from "./protocol";
 import { summarizeChunking } from "./protocol";
 
@@ -127,5 +127,46 @@ export function estimateEncodePlan(
     pageCount,
     gridCols: grid.cols,
     gridRows: grid.rows,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Robustness info surfaced on the Encode tab: physical module size, and
+// how much per-tile pixel damage the QR standard's own error correction
+// can shrug off. These are the two numbers that answer "how big does a
+// scan error have to be before this actually breaks?"
+
+/**
+ * Standard ISO/IEC 18004 error-correction capacities: the maximum
+ * fraction of a QR symbol's codewords that can be wrong and still
+ * recovered. Applies to *scattered* damage - QR's interleaving spreads a
+ * contiguous smudge across multiple codewords, which helps, but a smudge
+ * covering a large fraction of the symbol is still riskier than the same
+ * module count scattered randomly, regardless of what this percentage says.
+ */
+export const QR_ECC_TOLERANCE_PCT: Record<DensityProfile["qrEcc"], number> = {
+  L: 7,
+  M: 15,
+  Q: 25,
+  H: 30,
+};
+
+export interface TileRobustness {
+  moduleCount: number;
+  moduleSizeMm: number;
+  modulePx: number;
+  eccTolerancePct: number;
+}
+
+export function computeTileRobustness(profile: DensityProfile): TileRobustness {
+  const moduleCount = qrModuleCount(profile.qrVersion);
+  const drawableSizeMm = profile.tileSizeMm * LAYOUT.tileFillFraction;
+  const moduleSizeMm = drawableSizeMm / moduleCount;
+  const modulePx = (moduleSizeMm * profile.dpi) / 25.4;
+  return {
+    moduleCount,
+    moduleSizeMm,
+    modulePx,
+    eccTolerancePct: QR_ECC_TOLERANCE_PCT[profile.qrEcc],
   };
 }

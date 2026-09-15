@@ -5,6 +5,8 @@ import {
   computeGridLayout,
   shardPayloadSizeFor,
   estimateEncodePlan,
+  computeTileRobustness,
+  QR_ECC_TOLERANCE_PCT,
 } from "../../src/core/density";
 
 describe("density profiles", () => {
@@ -58,5 +60,36 @@ describe("estimateEncodePlan", () => {
     const plan = estimateEncodePlan(0, DENSITY_PROFILES.standard, PAGE_SIZES.letter);
     expect(plan.pageCount).toBeGreaterThanOrEqual(1);
     expect(Number.isFinite(plan.totalShards)).toBe(true);
+  });
+});
+
+describe("computeTileRobustness", () => {
+  it("computes sane module sizes that shrink as density increases", () => {
+    const robust = computeTileRobustness(DENSITY_PROFILES.robust);
+    const standard = computeTileRobustness(DENSITY_PROFILES.standard);
+    const archival = computeTileRobustness(DENSITY_PROFILES.archival);
+
+    expect(robust.moduleSizeMm).toBeGreaterThan(standard.moduleSizeMm);
+    expect(standard.moduleSizeMm).toBeGreaterThan(archival.moduleSizeMm);
+
+    // hand-computed reference values (tileSizeMm * 0.9 / moduleCount)
+    expect(robust.moduleSizeMm).toBeCloseTo((28 * 0.9) / 49, 3);
+    expect(standard.moduleSizeMm).toBeCloseTo((26 * 0.9) / 65, 3);
+    expect(archival.moduleSizeMm).toBeCloseTo((24 * 0.9) / 113, 3);
+  });
+
+  it("reports each profile's exact QR error-correction tolerance", () => {
+    expect(computeTileRobustness(DENSITY_PROFILES.robust).eccTolerancePct).toBe(QR_ECC_TOLERANCE_PCT.Q);
+    expect(computeTileRobustness(DENSITY_PROFILES.standard).eccTolerancePct).toBe(QR_ECC_TOLERANCE_PCT.M);
+    expect(computeTileRobustness(DENSITY_PROFILES.archival).eccTolerancePct).toBe(QR_ECC_TOLERANCE_PCT.M);
+    expect(QR_ECC_TOLERANCE_PCT.L).toBe(7);
+    expect(QR_ECC_TOLERANCE_PCT.H).toBe(30);
+  });
+
+  it("modulePx scales with DPI and stays comfortably printable (not sub-pixel)", () => {
+    for (const profile of Object.values(DENSITY_PROFILES)) {
+      const r = computeTileRobustness(profile);
+      expect(r.modulePx).toBeGreaterThan(2); // anything smaller isn't reliably printable
+    }
   });
 });

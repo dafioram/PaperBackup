@@ -1,10 +1,15 @@
 import { describe, it, expect } from "vitest";
 import { createCanvas } from "canvas";
-import { encodeDocument } from "../../src/core/encode";
+import { encodeDocument, type ContentInput } from "../../src/core/encode";
 import { DecodeSession, finishDecode } from "../../src/core/decode";
 import { renderPage, type Canvas2DLike, mmToPx } from "../../src/core/render";
 import { DENSITY_PROFILES, PAGE_SIZES } from "../../src/core/density";
 import { WrongPassphraseError } from "../../src/core/crypto";
+import { ContentType } from "../../src/core/envelope";
+
+function text(s: string): ContentInput {
+  return { kind: "text", text: s };
+}
 
 async function renderEncodedPages(
   pages: Awaited<ReturnType<typeof encodeDocument>>["pages"],
@@ -34,7 +39,7 @@ describe("full pipeline: encode -> render -> decode", () => {
     const profile = DENSITY_PROFILES.standard;
     const page = PAGE_SIZES.letter;
 
-    const encoded = await encodeDocument(originalText, {
+    const encoded = await encodeDocument(text(originalText), {
       title: "Full pipeline test",
       passphrase: null,
       profile,
@@ -51,7 +56,8 @@ describe("full pipeline: encode -> render -> decode", () => {
     expect(session.isReadyToReconstruct()).toBe(true);
 
     const result = await finishDecode(session, null);
-    expect(new TextDecoder().decode(result.plaintext)).toBe(originalText);
+    expect(result.contentType).toBe(ContentType.TEXT);
+    expect(new TextDecoder().decode(result.content)).toBe(originalText);
   }, 60000);
 
   it("round-trips an ENCRYPTED document and rejects the wrong passphrase", async () => {
@@ -60,7 +66,7 @@ describe("full pipeline: encode -> render -> decode", () => {
     const page = PAGE_SIZES.letter;
     const passphrase = "super-secret-passphrase-42";
 
-    const encoded = await encodeDocument(originalText, {
+    const encoded = await encodeDocument(text(originalText), {
       title: "Encrypted test",
       passphrase,
       profile,
@@ -77,7 +83,7 @@ describe("full pipeline: encode -> render -> decode", () => {
 
     // correct passphrase succeeds
     const result = await finishDecode(session, passphrase);
-    expect(new TextDecoder().decode(result.plaintext)).toBe(originalText);
+    expect(new TextDecoder().decode(result.content)).toBe(originalText);
   }, 60000);
 
   it("reconstructs successfully even when some tiles are simulated as unreadable (page-level erasure)", async () => {
@@ -85,7 +91,7 @@ describe("full pipeline: encode -> render -> decode", () => {
     const profile = DENSITY_PROFILES.robust; // highest parity ratio (0.5) - most tolerant profile
     const page = PAGE_SIZES.letter;
 
-    const encoded = await encodeDocument(originalText, {
+    const encoded = await encodeDocument(text(originalText), {
       title: "Erasure test",
       passphrase: null,
       profile,
@@ -103,7 +109,7 @@ describe("full pipeline: encode -> render -> decode", () => {
 
     if (session.isReadyToReconstruct()) {
       const result = await finishDecode(session, null);
-      expect(new TextDecoder().decode(result.plaintext)).toBe(originalText);
+      expect(new TextDecoder().decode(result.content)).toBe(originalText);
     } else {
       // If parity wasn't enough to cover a whole missing page, that's a legitimate
       // outcome too (proves the "not enough shards" path doesn't silently succeed) -
@@ -116,7 +122,7 @@ describe("full pipeline: encode -> render -> decode", () => {
     const profile = DENSITY_PROFILES.standard;
     const page = PAGE_SIZES.letter;
 
-    const docA = await encodeDocument("Document A content. ".repeat(50), {
+    const docA = await encodeDocument(text("Document A content. ".repeat(50)), {
       title: "A",
       passphrase: null,
       profile,
@@ -125,7 +131,7 @@ describe("full pipeline: encode -> render -> decode", () => {
     // Two independent encodes of similar-length text get different random docIds,
     // so DecodeSession should simply ignore the second document's tiles rather than
     // mixing them in - proving cross-document contamination can't happen.
-    const docB = await encodeDocument("Document B content. ".repeat(50), {
+    const docB = await encodeDocument(text("Document B content. ".repeat(50)), {
       title: "B",
       passphrase: null,
       profile,
@@ -142,6 +148,32 @@ describe("full pipeline: encode -> render -> decode", () => {
     expect(session.getIgnoredForeignTileCount()).toBeGreaterThan(0);
     expect(session.isReadyToReconstruct()).toBe(true);
     const result = await finishDecode(session, null);
-    expect(new TextDecoder().decode(result.plaintext)).toBe("Document A content. ".repeat(50));
+    expect(new TextDecoder().decode(result.content)).toBe("Document A content. ".repeat(50));
+  }, 60000);
+
+  it("round-trips arbitrary BINARY content with a filename, undamaged by any text encoding", async () => {
+    const profile = DENSITY_PROFILES.standard;
+    const page = PAGE_SIZES.letter;
+
+    // Deliberately includes every byte value, including ones that are invalid UTF-8
+    // on their own (0x80-0xFF as lone bytes) - this would corrupt silently if the
+    // pipeline ever routed binary data through a text encode/decode step by mistake.
+    const bytes = new Uint8Array(600);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 37 + 11) % 256;
+
+    const encoded = await encodeDocument(
+      { kind: "binary", bytes, filename: "secret-key.bin" },
+      { title: "Binary test", passphrase: "binary-passphrase", profile, page },
+    );
+    const renderedPages = await renderEncodedPages(encoded.pages, profile, page);
+
+    const session = new DecodeSession();
+    for (const img of renderedPages) session.addImage(img.data, img.width, img.height);
+    expect(session.isReadyToReconstruct()).toBe(true);
+
+    const result = await finishDecode(session, "binary-passphrase");
+    expect(result.contentType).toBe(ContentType.BINARY);
+    expect(result.filename).toBe("secret-key.bin");
+    expect([...result.content]).toEqual([...bytes]);
   }, 60000);
 });

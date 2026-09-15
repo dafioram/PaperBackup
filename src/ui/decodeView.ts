@@ -1,5 +1,8 @@
-import { DecodeSession, finishDecode, HashMismatchError } from "../core/decode";
+import { DecodeSession, finishDecode, HashMismatchError, type DiagnosticsReport, type TileVisual } from "../core/decode";
 import { WrongPassphraseError } from "../core/crypto";
+import { unitSquareToQuad } from "../core/homography";
+import { ContentType, InvalidEnvelopeError } from "../core/envelope";
+import { bytesToHex, bytesToBase64 } from "../core/binaryEncodings";
 
 export function renderDecodeView(container: HTMLElement): void {
   container.innerHTML = `
@@ -36,6 +39,7 @@ export function renderDecodeView(container: HTMLElement): void {
 
       <div id="dec-progress"></div>
       <div id="dec-status"></div>
+      <div id="dec-diagnostics"></div>
       <div id="dec-result"></div>
     </div>
   `;
@@ -51,6 +55,7 @@ export function renderDecodeView(container: HTMLElement): void {
   const resetBtn = container.querySelector<HTMLButtonElement>("#dec-reset")!;
   const progressEl = container.querySelector<HTMLDivElement>("#dec-progress")!;
   const statusEl = container.querySelector<HTMLDivElement>("#dec-status")!;
+  const diagnosticsEl = container.querySelector<HTMLDivElement>("#dec-diagnostics")!;
   const resultEl = container.querySelector<HTMLDivElement>("#dec-result")!;
 
   let session = new DecodeSession();
@@ -64,6 +69,7 @@ export function renderDecodeView(container: HTMLElement): void {
     passphraseInput.value = "";
     progressEl.innerHTML = "";
     statusEl.innerHTML = "";
+    diagnosticsEl.innerHTML = "";
     resultEl.innerHTML = "";
     stopCamera();
   }
@@ -77,9 +83,14 @@ export function renderDecodeView(container: HTMLElement): void {
     }
     const pct = p.blocksTotal > 0 ? Math.round((p.blocksComplete / p.blocksTotal) * 100) : 0;
     const ready = p.blocksComplete === p.blocksTotal;
+    const diag = session.getDiagnostics();
+    const errorNote =
+      diag && diag.tilesWithBitErrors > 0
+        ? ` &middot; ${diag.tilesWithBitErrors} tile${diag.tilesWithBitErrors === 1 ? "" : "s"} needed error correction so far`
+        : "";
     progressEl.innerHTML = `
       <div class="status-box ${ready ? "ok" : ""}">
-        ${p.tilesCollected} tile${p.tilesCollected === 1 ? "" : "s"} read &middot; ${p.blocksComplete} of ${p.blocksTotal} block${p.blocksTotal === 1 ? "" : "s"} complete
+        ${p.tilesCollected} tile${p.tilesCollected === 1 ? "" : "s"} read &middot; ${p.blocksComplete} of ${p.blocksTotal} block${p.blocksTotal === 1 ? "" : "s"} complete${errorNote}
         <div class="progress-bar"><div style="width:${pct}%"></div></div>
       </div>
     `;
@@ -178,6 +189,7 @@ export function renderDecodeView(container: HTMLElement): void {
 
   async function runDecode(): Promise<void> {
     resultEl.innerHTML = "";
+    diagnosticsEl.innerHTML = "";
     if (!session.isReadyToReconstruct()) {
       const p = session.progress();
       if (p.status === "empty") {
@@ -191,25 +203,64 @@ export function renderDecodeView(container: HTMLElement): void {
     decodeBtn.disabled = true;
     try {
       const result = await finishDecode(session, passphraseInput.value || null);
-      const text = new TextDecoder().decode(result.plaintext);
       statusEl.innerHTML = `<div class="status-box ok">Decoded successfully - checksum verified.</div>`;
-      resultEl.innerHTML = `
-        <div class="field">
-          <label>Recovered text</label>
-          <div class="result-text" id="dec-result-text"></div>
-        </div>
-        <div class="button-row" style="margin-top:0.5rem;">
-          <button class="secondary" id="dec-copy">Copy to clipboard</button>
-        </div>
-      `;
-      container.querySelector<HTMLDivElement>("#dec-result-text")!.textContent = text;
-      container.querySelector<HTMLButtonElement>("#dec-copy")!.addEventListener("click", () => {
-        void navigator.clipboard.writeText(text);
-      });
+
+      const diag = session.getDiagnostics();
+      if (diag) {
+        renderDiagnosticsPanel(diagnosticsEl, diag, session.getWorstTiles(6));
+      }
+
+      if (result.contentType === ContentType.TEXT) {
+        const text = new TextDecoder().decode(result.content);
+        resultEl.innerHTML = `
+          <div class="field">
+            <label>Recovered text</label>
+            <div class="result-text" id="dec-result-text"></div>
+          </div>
+          <div class="button-row" style="margin-top:0.5rem;">
+            <button class="secondary" id="dec-copy">Copy to clipboard</button>
+          </div>
+        `;
+        container.querySelector<HTMLDivElement>("#dec-result-text")!.textContent = text;
+        container.querySelector<HTMLButtonElement>("#dec-copy")!.addEventListener("click", () => {
+          void navigator.clipboard.writeText(text);
+        });
+      } else {
+        const hex = bytesToHex(result.content);
+        const base64 = bytesToBase64(result.content);
+        const filename = result.filename ?? "recovered-data.bin";
+        const blob = new Blob([result.content as unknown as BlobPart]);
+        const url = URL.createObjectURL(blob);
+
+        resultEl.innerHTML = `
+          <div class="field">
+            <label>Recovered binary data${result.filename ? ` &mdash; ${escapeHtml(result.filename)}` : ""} (${result.content.length.toLocaleString()} bytes)</label>
+            <div class="result-text" id="dec-result-hex"></div>
+          </div>
+          <div class="button-row" style="margin-top:0.5rem;">
+            <a id="dec-download" class="secondary" style="display:inline-block;padding:0.65rem 1.2rem;border-radius:5px;border:1px solid var(--rule-strong);text-decoration:none;color:var(--ink);font-weight:600;"></a>
+            <button class="secondary" id="dec-copy-hex">Copy as hex</button>
+            <button class="secondary" id="dec-copy-b64">Copy as base64</button>
+          </div>
+        `;
+        container.querySelector<HTMLDivElement>("#dec-result-hex")!.textContent = hex;
+        const downloadLink = container.querySelector<HTMLAnchorElement>("#dec-download")!;
+        downloadLink.href = url;
+        downloadLink.download = filename;
+        downloadLink.textContent = `Download as "${filename}"`;
+        container.querySelector<HTMLButtonElement>("#dec-copy-hex")!.addEventListener("click", () => {
+          void navigator.clipboard.writeText(hex);
+        });
+        container.querySelector<HTMLButtonElement>("#dec-copy-b64")!.addEventListener("click", () => {
+          void navigator.clipboard.writeText(base64);
+        });
+      }
     } catch (err) {
       if (err instanceof WrongPassphraseError) {
         statusEl.innerHTML = `<div class="status-box error">Wrong passphrase (or the data is corrupted beyond recovery). Double-check it and try again.</div>`;
       } else if (err instanceof HashMismatchError) {
+        statusEl.innerHTML = `<div class="status-box error">${escapeHtml(err.message)}</div>`;
+      } else if (err instanceof InvalidEnvelopeError) {
         statusEl.innerHTML = `<div class="status-box error">${escapeHtml(err.message)}</div>`;
       } else {
         const message = err instanceof Error ? err.message : String(err);
@@ -221,6 +272,117 @@ export function renderDecodeView(container: HTMLElement): void {
   }
 
   decodeBtn.addEventListener("click", () => void runDecode());
+}
+
+/** Draws a captured tile crop with a red overlay over every module that disagreed with its known-correct value. */
+function renderTileVisualCanvas(visual: TileVisual & { errorRate: number }): HTMLCanvasElement {
+  const canvas = document.createElement("canvas");
+  canvas.width = visual.crop.width;
+  canvas.height = visual.crop.height;
+  const ctx = canvas.getContext("2d")!;
+  const imageData = new ImageData(new Uint8ClampedArray(visual.crop.data), visual.crop.width, visual.crop.height);
+  ctx.putImageData(imageData, 0, 0);
+
+  const homography = unitSquareToQuad(visual.quad);
+  ctx.fillStyle = "rgba(220, 38, 38, 0.7)";
+  for (const pos of visual.mismatchPositions) {
+    const u0 = pos.col / visual.moduleCount;
+    const u1 = (pos.col + 1) / visual.moduleCount;
+    const v0 = pos.row / visual.moduleCount;
+    const v1 = (pos.row + 1) / visual.moduleCount;
+    const p00 = homography.map(u0, v0);
+    const p10 = homography.map(u1, v0);
+    const p11 = homography.map(u1, v1);
+    const p01 = homography.map(u0, v1);
+    ctx.beginPath();
+    ctx.moveTo(p00.x, p00.y);
+    ctx.lineTo(p10.x, p10.y);
+    ctx.lineTo(p11.x, p11.y);
+    ctx.lineTo(p01.x, p01.y);
+    ctx.closePath();
+    ctx.fill();
+  }
+  return canvas;
+}
+
+function blockStatusLabel(status: string): string {
+  switch (status) {
+    case "perfect":
+      return "read cleanly, no recovery needed";
+    case "recovered":
+      return "recovered using redundancy";
+    case "at-limit":
+      return "recovered right at the limit - zero shards to spare";
+    case "incomplete":
+      return "not enough tiles yet";
+    default:
+      return status;
+  }
+}
+
+function renderDiagnosticsPanel(container: HTMLElement, diag: DiagnosticsReport, worstTiles: (TileVisual & { errorRate: number })[]): void {
+  const headline = diag.perfectScan
+    ? `Perfect scan: every tile read directly, 0 errors, no redundancy needed.`
+    : `Recovered using redundancy: ${diag.worstBlockMarginUsedPct.toFixed(0)}% of the tightest block's error-tolerance budget was used.`;
+  const headlineClass = diag.perfectScan ? "ok" : diag.blocks.some((b) => b.status === "at-limit") ? "error" : "ok";
+
+  const blockRows =
+    diag.blocks.length > 1
+      ? diag.blocks
+          .map(
+            (b) =>
+              `<div class="hint">Block ${b.blockIndex + 1}: ${b.received}/${b.n} tiles read (needed ${b.k}) - ${blockStatusLabel(b.status)}${
+                b.m > 0 ? ` (${((b.dataShardsMissing / b.m) * 100).toFixed(0)}% of ${b.m} redundancy shards used)` : ""
+              }</div>`,
+          )
+          .join("")
+      : "";
+
+  const bitErrorLine =
+    diag.tilesWithBitErrorStats > 0
+      ? `<div class="hint">Bit-level check: ${diag.tilesWithBitErrors} of ${diag.tilesWithBitErrorStats} tiles had camera/print noise QR's own error correction fixed (average ${(diag.averageBitErrorRate * 100).toFixed(3)}% of modules, worst tile ${(diag.worstTileBitErrorRate * 100).toFixed(2)}%).</div>`
+      : "";
+
+  container.innerHTML = `
+    <div class="status-box ${headlineClass}" style="margin-top:0.75rem;">
+      ${headline}
+      ${blockRows}
+      ${bitErrorLine}
+    </div>
+  `;
+
+  if (worstTiles.length > 0) {
+    const gallery = document.createElement("div");
+    gallery.className = "pages-gallery";
+    gallery.style.marginTop = "0.75rem";
+    const heading = document.createElement("div");
+    heading.className = "hint";
+    heading.textContent = "Tiles with the most corrected errors (red = module disagreed with its known-correct value):";
+    gallery.appendChild(heading);
+
+    const row = document.createElement("div");
+    row.style.display = "flex";
+    row.style.flexWrap = "wrap";
+    row.style.gap = "0.6rem";
+    row.style.marginTop = "0.4rem";
+    for (const tile of worstTiles) {
+      const card = document.createElement("div");
+      card.className = "page-card";
+      card.style.width = "140px";
+      const canvas = renderTileVisualCanvas(tile);
+      canvas.style.width = "140px";
+      canvas.style.height = "140px";
+      canvas.style.imageRendering = "pixelated";
+      const caption = document.createElement("div");
+      caption.className = "page-card-footer";
+      caption.style.fontSize = "0.72rem";
+      caption.textContent = `${tile.mismatchPositions.length} modules (${(tile.errorRate * 100).toFixed(2)}%)`;
+      card.append(canvas, caption);
+      row.appendChild(card);
+    }
+    gallery.appendChild(row);
+    container.appendChild(gallery);
+  }
 }
 
 function escapeHtml(s: string): string {

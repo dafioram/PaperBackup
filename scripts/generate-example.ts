@@ -22,12 +22,15 @@ async function main() {
   const profile = DENSITY_PROFILES.standard;
   const page = PAGE_SIZES.letter;
 
-  const result = await encodeDocument(EXAMPLE_TEXT, {
-    title: EXAMPLE_TITLE,
-    passphrase: EXAMPLE_PASSPHRASE,
-    profile,
-    page,
-  });
+  const result = await encodeDocument(
+    { kind: "text", text: EXAMPLE_TEXT },
+    {
+      title: EXAMPLE_TITLE,
+      passphrase: EXAMPLE_PASSPHRASE,
+      profile,
+      page,
+    },
+  );
 
   const widthPx = mmToPx(page.widthMm, profile.dpi);
   const heightPx = mmToPx(page.heightMm, profile.dpi);

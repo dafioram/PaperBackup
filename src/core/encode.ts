@@ -1,12 +1,23 @@
-// Encode-side orchestration: turns plaintext + options into a list of
-// per-page render plans, ready to hand to render.ts (canvas) or
-// pdfExport.ts (multi-page PDF).
+// Encode-side orchestration: turns content (text or binary) + options
+// into a list of per-page render plans, ready to hand to render.ts
+// (canvas) or pdfExport.ts (multi-page PDF).
 
 import type { DensityProfile, PageSizeMm, TilePlan } from "./types";
 import { encryptWithPassphrase, sha256 } from "./crypto";
 import { buildTilePlans, randomDocId } from "./protocol";
 import { shardPayloadSizeFor, computeGridLayout } from "./density";
+import { packEnvelope, ContentType } from "./envelope";
 import type { PageMetadata } from "./render";
+
+/**
+ * "text" is UTF-8 encoded automatically. "binary" is used as-is - this is
+ * how the Hex/Base64/File input modes all feed the same pipeline: they
+ * just parse their respective input format down to raw bytes first (see
+ * binaryEncodings.ts), then hand those bytes over as ContentInput.
+ */
+export type ContentInput =
+  | { kind: "text"; text: string }
+  | { kind: "binary"; bytes: Uint8Array; filename?: string };
 
 export interface EncodeOptions {
   title: string;
@@ -26,12 +37,15 @@ export interface EncodeResult {
   totalShards: number;
 }
 
-export async function encodeDocument(plaintext: string, opts: EncodeOptions): Promise<EncodeResult> {
-  const plaintextBytes = new TextEncoder().encode(plaintext);
+export async function encodeDocument(content: ContentInput, opts: EncodeOptions): Promise<EncodeResult> {
+  const envelopeBytes = packEnvelope(
+    content.kind === "text"
+      ? { contentType: ContentType.TEXT, filename: null, content: new TextEncoder().encode(content.text) }
+      : { contentType: ContentType.BINARY, filename: content.filename ?? null, content: content.bytes },
+  );
+
   const encrypted = Boolean(opts.passphrase);
-  const payload = encrypted
-    ? await encryptWithPassphrase(plaintextBytes, opts.passphrase as string)
-    : plaintextBytes;
+  const payload = encrypted ? await encryptWithPassphrase(envelopeBytes, opts.passphrase as string) : envelopeBytes;
 
   const hash = await sha256(payload);
   const docId = randomDocId();
@@ -68,4 +82,13 @@ export async function encodeDocument(plaintext: string, opts: EncodeOptions): Pr
   }
 
   return { pages, docIdHex, totalShards: tiles.length };
+}
+
+/** The envelope's exact byte size for a given content input - used by the UI to compute a live page-count estimate without re-running the whole encode pipeline. */
+export function envelopeSizeFor(content: ContentInput): number {
+  return packEnvelope(
+    content.kind === "text"
+      ? { contentType: ContentType.TEXT, filename: null, content: new TextEncoder().encode(content.text) }
+      : { contentType: ContentType.BINARY, filename: content.filename ?? null, content: content.bytes },
+  ).length;
 }

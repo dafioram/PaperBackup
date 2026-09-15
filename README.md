@@ -47,11 +47,23 @@ Requires Node 20+.
 
 ## Using the app
 
-**Encode tab:** paste text, optionally set a title and a passphrase,
-pick a print-quality profile and page size, and click "Generate pages".
-You get a downloadable PNG per page and one combined PDF. **When
-printing, choose "Actual size" in the print dialog, not "Fit to page"**
-— auto-scaling changes the tile spacing this format assumes.
+**Encode tab:** choose a content type — **Text**, **Hex**, **Base64**, or
+**File** — then optionally set a title and a passphrase, pick a
+print-quality profile and page size, and click "Generate pages". You get
+a downloadable PNG per page and one combined PDF. **When printing,
+choose "Actual size" in the print dialog, not "Fit to page"** —
+auto-scaling changes the tile spacing this format assumes. The estimate
+panel also reports each tile's module size (mm/px) and the selected QR
+error-correction level's standard damage tolerance, so you have a
+concrete sense of how small a defect has to be before it matters.
+
+Hex and Base64 are parsed strictly (whitespace stripped, but otherwise
+rejected outright rather than guessed at) into raw bytes before
+encoding — they're not sent through as literal text, which would double
+their size for no reason. File mode reads the file's exact bytes and
+carries its filename through to decode. All four modes end up as the
+same byte-oriented pipeline underneath; see `ContentInput` in
+[`src/core/encode.ts`](src/core/encode.ts).
 
 **Decode tab:** upload a photo, a scan, or a PDF (you can select several
 files at once — extra pages, or a couple of retry photos of the same
@@ -59,6 +71,33 @@ page), or use "Use camera instead" to scan continuously: hover the phone
 over the page and tiles accumulate automatically as different regions
 come into view, with a live progress readout. Enter the passphrase if
 the document was encrypted, click Decode.
+
+Recovered **text** content shows in a copyable text box, as you'd
+expect. Recovered **binary** content (Hex/Base64/File input) instead
+shows as a hex readout with "copy as hex," "copy as base64," and
+"download as file" actions — using the original filename if the input
+came from File mode.
+
+After a successful decode, a diagnostics panel reports exactly what
+happened during reconstruction:
+
+- **Shard-level margin**: whether every tile was read directly (a
+  "perfect scan") or how much of the redundancy budget a block had to
+  spend to recover missing tiles — e.g. "80% of the tightest block's
+  error-tolerance budget was used," the same number you'd compute by
+  hand as *(missing data tiles) / (parity shards available)*.
+- **Bit-level error map**: since a successfully-decoded tile's exact
+  bytes are known, the app re-renders the ideal module grid and diffs it
+  against what the camera/scanner actually captured, using jsQR's own
+  reported corner points to project one onto the other. This gives a
+  real measured bit-error rate (not an estimate) and a visual overlay —
+  the tiles with the most corrected errors are shown with a red mask
+  over every module that disagreed with its known-correct value, so you
+  can see exactly where the noise was.
+
+See `computeErrorMap` and `unitSquareToQuad` in
+[`src/core/errorMap.ts`](src/core/errorMap.ts) and
+[`src/core/homography.ts`](src/core/homography.ts) for how this works.
 
 ## Print-quality profiles
 
@@ -117,6 +156,26 @@ resolution the input image actually has (see `locateTilesByKnownGrid` in
 [`src/core/decode.ts`](src/core/decode.ts)) rather than trusting a
 nominal print DPI.
 
+### Content envelope
+
+What actually gets encrypted and chunked into shards isn't the raw text
+or file bytes directly - it's wrapped in a small envelope first, so the
+decoder knows what it got back:
+
+| Bytes | Field | Notes |
+|---|---|---|
+| 1 | envelope version | currently `1` |
+| 1 | content type | `0` = text, `1` = binary |
+| 1 | filename length | `0`-`255`, `0` = no filename |
+| N | filename | UTF-8, only present if length > 0 |
+| rest | content | the actual text (UTF-8) or binary bytes |
+
+This wrapping happens *before* encryption, so the content type and
+filename are covered by the passphrase too. See
+[`src/core/envelope.ts`](src/core/envelope.ts). It's a separate version
+number from the tile header's `format version` above - the tile/shard
+wire format and the content envelope format can evolve independently.
+
 ## Testing
 
 ```bash
@@ -127,12 +186,19 @@ npm run test:e2e:headed # end-to-end tests, a real visible browser window
 ```
 
 The unit/integration suite (`test/unit`, `test/integration`) covers the
-GF(256)/Reed-Solomon math, encryption, the wire format, density
-profiles, PDF export, and — most importantly — full round trips that
-render real pages with `node-canvas` and decode them back with the exact
-same code the browser UI uses, including an encrypted round trip, a
-wrong-passphrase rejection, page-level erasure tolerance, and
-cross-document contamination prevention. None of that needs a browser.
+GF(256)/Reed-Solomon math, encryption, the content envelope, strict
+hex/base64 parsing, the wire format, density profiles, PDF export, the
+projective-transform math and bit-level error map behind the decode
+diagnostics, and — most importantly — full round trips that render real
+pages with `node-canvas` and decode them back with the exact same code
+the browser UI uses, including an encrypted round trip, a
+wrong-passphrase rejection, page-level erasure tolerance,
+cross-document contamination prevention, a binary-content-with-filename
+round trip using every possible byte value, and diagnostics scenarios
+engineered to hit exact, checkable numbers (e.g. a test that deliberately
+drops shards until exactly 80% of a block's redundancy budget is
+consumed, and asserts the reported stats match). None of that needs a
+browser.
 
 `test/integration/exampleFixture.test.ts` loads the committed example
 at [`examples/sample-encoded/`](examples/sample-encoded) from disk and
@@ -146,8 +212,10 @@ npx vite-node scripts/generate-example.ts
 
 `test/e2e/app.spec.ts` (Playwright) drives the actual UI: generate →
 download → switch tabs → re-upload → decode, for a plain document, an
-encrypted one (including a wrong-passphrase check), and a PDF download.
-First-time setup needs real browser binaries:
+encrypted one (including a wrong-passphrase check), a PDF download, hex
+input decoding back to a hex readout, and a real file upload round-trip
+that checks the recovered filename. First-time setup needs real browser
+binaries:
 
 ```bash
 npx playwright install chromium
@@ -179,6 +247,12 @@ display: `xvfb-run npm run test:e2e:headed`.
   for anything you can't reproduce another way.
 - Camera scanning needs HTTPS (or `localhost`) — a browser requirement
   for `getUserMedia`, not something this app can work around.
+- **The content envelope is a format version, same as the tile header.**
+  Pages printed before the envelope existed won't decode with this
+  version of the app (they'll fail cleanly with an "unrecognized content
+  format" error, not silently produce garbage) - `unpackEnvelope` checks
+  a version byte before trusting anything else. If you need to keep
+  reading old pages, pin the app version you print with.
 
 ## Deploying
 

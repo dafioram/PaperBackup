@@ -33,7 +33,13 @@ export function encodeQrModules(data: Uint8Array, version: number, ecc: QrEccLev
 
 export interface ScannedTile {
   bytes: Uint8Array;
-  location: { topLeftCorner: { x: number; y: number }; bottomRightCorner: { x: number; y: number } };
+  version: number;
+  location: { topLeftCorner: Point; topRightCorner: Point; bottomRightCorner: Point; bottomLeftCorner: Point };
+}
+
+export interface Point {
+  x: number;
+  y: number;
 }
 
 /**
@@ -51,9 +57,12 @@ export function scanAllQrCodes(imageData: Uint8ClampedArray, width: number, heig
 
     found.push({
       bytes: new Uint8Array(result.binaryData),
+      version: result.version,
       location: {
         topLeftCorner: result.location.topLeftCorner,
+        topRightCorner: result.location.topRightCorner,
         bottomRightCorner: result.location.bottomRightCorner,
+        bottomLeftCorner: result.location.bottomLeftCorner,
       },
     });
 

@@ -213,6 +213,22 @@ select:focus {
   font-size: 0.9rem;
 }
 
+.mode-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.88rem;
+  font-weight: 600;
+  padding: 0.45rem 0.85rem;
+  border: 1px solid var(--rule-strong);
+  border-radius: 5px;
+  cursor: pointer;
+}
+.mode-option:has(input:checked) {
+  border-color: var(--signal);
+  background: var(--signal-soft);
+}
+
 .profile-options {
   display: flex;
   flex-direction: column;

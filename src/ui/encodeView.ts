@@ -1,9 +1,34 @@
-import { DENSITY_PROFILES, PAGE_SIZES, estimateEncodePlan } from "../core/density";
-import { encodeDocument } from "../core/encode";
+import { DENSITY_PROFILES, PAGE_SIZES, estimateEncodePlan, computeTileRobustness } from "../core/density";
+import { encodeDocument, envelopeSizeFor, type ContentInput } from "../core/encode";
 import { renderPage, mmToPx, type Canvas2DLike } from "../core/render";
 import { buildPdf } from "../core/pdfExport";
 import { ENCRYPTION_OVERHEAD_BYTES } from "../core/crypto";
+import { parseHex, parseBase64 } from "../core/binaryEncodings";
 import type { DensityProfile, PageSizeMm } from "../core/types";
+
+type Mode = "text" | "hex" | "base64" | "file";
+
+interface ModeConfig {
+  label: string;
+  placeholder: string;
+  hint: string;
+}
+
+const MODE_CONFIG: Record<Exclude<Mode, "file">, ModeConfig> = {
+  text: { label: "Text to back up", placeholder: "Paste or type the text you want on paper\u2026", hint: "" },
+  hex: {
+    label: "Hex to back up",
+    placeholder: "e.g. 48656c6c6f2c20776f726c6421",
+    hint: "Whitespace/newlines are ignored. Must be an even number of 0-9/a-f digits - e.g. the output of `xxd -p`.",
+  },
+  base64: {
+    label: "Base64 to back up",
+    placeholder: "e.g. SGVsbG8sIHdvcmxkIQ==",
+    hint: "Whitespace/newlines are ignored. Standard base64 alphabet (A-Z a-z 0-9 + /) with = padding.",
+  },
+};
+
+type ContentResult = { content: ContentInput; byteLength: number } | { error: string | null };
 
 export function renderEncodeView(container: HTMLElement): void {
   container.innerHTML = `
@@ -15,8 +40,25 @@ export function renderEncodeView(container: HTMLElement): void {
       </div>
 
       <div class="field">
-        <label for="enc-text">Text to back up</label>
+        <label>Content type</label>
+        <div class="button-row" id="enc-mode-row">
+          <label class="mode-option"><input type="radio" name="enc-mode" value="text" checked /> Text</label>
+          <label class="mode-option"><input type="radio" name="enc-mode" value="hex" /> Hex</label>
+          <label class="mode-option"><input type="radio" name="enc-mode" value="base64" /> Base64</label>
+          <label class="mode-option"><input type="radio" name="enc-mode" value="file" /> File</label>
+        </div>
+      </div>
+
+      <div class="field" id="enc-text-field">
+        <label for="enc-text" id="enc-text-label">Text to back up</label>
         <textarea id="enc-text" placeholder="Paste or type the text you want on paper&hellip;"></textarea>
+        <span class="hint" id="enc-text-hint"></span>
+      </div>
+
+      <div class="field" id="enc-file-field" hidden>
+        <label for="enc-file">File to back up</label>
+        <input type="file" id="enc-file" />
+        <span class="hint">Any file type. Larger files need more pages - check the estimate below before printing.</span>
       </div>
 
       <div class="checkbox-row">
@@ -42,6 +84,7 @@ export function renderEncodeView(container: HTMLElement): void {
       </div>
 
       <div class="estimate" id="enc-estimate"></div>
+      <div id="enc-robustness" class="hint" style="line-height:1.6;"></div>
 
       <div class="button-row">
         <button class="primary" id="enc-generate">Generate pages</button>
@@ -53,16 +96,25 @@ export function renderEncodeView(container: HTMLElement): void {
   `;
 
   const titleInput = container.querySelector<HTMLInputElement>("#enc-title")!;
+  const modeRow = container.querySelector<HTMLDivElement>("#enc-mode-row")!;
+  const textField = container.querySelector<HTMLDivElement>("#enc-text-field")!;
+  const textLabel = container.querySelector<HTMLLabelElement>("#enc-text-label")!;
   const textArea = container.querySelector<HTMLTextAreaElement>("#enc-text")!;
+  const textHint = container.querySelector<HTMLSpanElement>("#enc-text-hint")!;
+  const fileField = container.querySelector<HTMLDivElement>("#enc-file-field")!;
+  const fileInput = container.querySelector<HTMLInputElement>("#enc-file")!;
   const encryptCheckbox = container.querySelector<HTMLInputElement>("#enc-encrypt")!;
   const passphraseField = container.querySelector<HTMLDivElement>("#enc-passphrase-field")!;
   const passphraseInput = container.querySelector<HTMLInputElement>("#enc-passphrase")!;
   const profileOptionsEl = container.querySelector<HTMLDivElement>("#enc-profile-options")!;
   const pageSizeSelect = container.querySelector<HTMLSelectElement>("#enc-pagesize")!;
   const estimateEl = container.querySelector<HTMLDivElement>("#enc-estimate")!;
+  const robustnessEl = container.querySelector<HTMLDivElement>("#enc-robustness")!;
   const generateBtn = container.querySelector<HTMLButtonElement>("#enc-generate")!;
   const statusEl = container.querySelector<HTMLDivElement>("#enc-status")!;
   const galleryEl = container.querySelector<HTMLDivElement>("#enc-gallery")!;
+
+  let selectedFile: { bytes: Uint8Array; name: string } | null = null;
 
   // -- build profile radio options --
   for (const profile of Object.values(DENSITY_PROFILES)) {
@@ -92,22 +144,99 @@ export function renderEncodeView(container: HTMLElement): void {
   function selectedPage(): PageSizeMm {
     return PAGE_SIZES[pageSizeSelect.value as PageSizeMm["id"]];
   }
+  function selectedMode(): Mode {
+    return container.querySelector<HTMLInputElement>('input[name="enc-mode"]:checked')!.value as Mode;
+  }
+
+  function updateModeUI(): void {
+    const mode = selectedMode();
+    if (mode === "file") {
+      textField.hidden = true;
+      fileField.hidden = false;
+    } else {
+      textField.hidden = false;
+      fileField.hidden = true;
+      const cfg = MODE_CONFIG[mode];
+      textLabel.textContent = cfg.label;
+      textArea.placeholder = cfg.placeholder;
+      textHint.textContent = cfg.hint;
+    }
+    updateEstimate();
+  }
+  modeRow.addEventListener("change", updateModeUI);
+
+  fileInput.addEventListener("change", async () => {
+    const file = fileInput.files?.[0];
+    if (!file) {
+      selectedFile = null;
+    } else {
+      const buf = await file.arrayBuffer();
+      selectedFile = { bytes: new Uint8Array(buf), name: file.name };
+    }
+    updateEstimate();
+  });
+
+  /** Parses whatever the current mode's input is into bytes. Never throws - parse failures come back as `{ error }`. */
+  function tryGetContent(): ContentResult {
+    const mode = selectedMode();
+    if (mode === "file") {
+      if (!selectedFile) return { error: null };
+      return {
+        content: { kind: "binary", bytes: selectedFile.bytes, filename: selectedFile.name },
+        byteLength: selectedFile.bytes.length,
+      };
+    }
+    if (mode === "text") {
+      const text = textArea.value;
+      return { content: { kind: "text", text }, byteLength: new TextEncoder().encode(text).length };
+    }
+    // hex or base64
+    const raw = textArea.value;
+    if (raw.trim().length === 0) return { error: null };
+    try {
+      const bytes = mode === "hex" ? parseHex(raw) : parseBase64(raw);
+      return { content: { kind: "binary", bytes }, byteLength: bytes.length };
+    } catch (e) {
+      return { error: e instanceof Error ? e.message : String(e) };
+    }
+  }
 
   function updateEstimate(): void {
-    const plaintextBytes = new TextEncoder().encode(textArea.value).length;
-    const overhead = encryptCheckbox.checked ? ENCRYPTION_OVERHEAD_BYTES : 0;
-    const totalPayloadLength = plaintextBytes + overhead;
-    const plan = estimateEncodePlan(totalPayloadLength, selectedProfile(), selectedPage());
+    const parsed = tryGetContent();
+    if ("error" in parsed) {
+      estimateEl.innerHTML = "";
+      robustnessEl.innerHTML = parsed.error ? `<span style="color:var(--alert)">${escapeHtml(parsed.error)}</span>` : "";
+      generateBtn.disabled = true;
+      return;
+    }
 
+    const envelopeLength = envelopeSizeFor(parsed.content);
+    const overhead = encryptCheckbox.checked ? ENCRYPTION_OVERHEAD_BYTES : 0;
+    const totalPayloadLength = envelopeLength + overhead;
+    const plan = estimateEncodePlan(totalPayloadLength, selectedProfile(), selectedPage());
     const redundancyPct = plan.totalDataShards > 0 ? Math.round((plan.totalParityShards / plan.totalDataShards) * 100) : 0;
 
     estimateEl.innerHTML = `
-      <div class="stat"><span class="value">${plaintextBytes.toLocaleString()} B</span><span class="label">input text</span></div>
+      <div class="stat"><span class="value">${parsed.byteLength.toLocaleString()} B</span><span class="label">input data</span></div>
       <div class="stat"><span class="value">${plan.pageCount}</span><span class="label">page${plan.pageCount === 1 ? "" : "s"}</span></div>
       <div class="stat"><span class="value">${plan.totalShards}</span><span class="label">QR tiles (${plan.totalDataShards} data + ${plan.totalParityShards} parity)</span></div>
       <div class="stat"><span class="value">${redundancyPct}%</span><span class="label">redundancy</span></div>
     `;
-    generateBtn.disabled = plaintextBytes === 0;
+    generateBtn.disabled = parsed.byteLength === 0;
+
+    const profile = selectedProfile();
+    const r = computeTileRobustness(profile);
+    const largeDocWarning =
+      plan.pageCount > 50
+        ? ` <strong style="color:var(--alert)">${plan.pageCount} pages is a lot to print and re-scan - consider whether all of this needs to be on paper.</strong>`
+        : "";
+    robustnessEl.innerHTML = `
+      Each tile: <strong>${r.moduleCount}&times;${r.moduleCount}</strong> modules, about <strong>${r.moduleSizeMm.toFixed(2)}mm</strong>
+      (~${r.modulePx.toFixed(1)}px at ${profile.dpi} DPI) per module.
+      Error correction level ${profile.qrEcc} tolerates roughly <strong>${r.eccTolerancePct}%</strong> scattered module damage per tile
+      before that tile fails on its own - beyond that, the ${redundancyPct}% cross-tile redundancy above is the real safety net,
+      tolerating a whole tile or page being unreadable as long as enough others come through.${largeDocWarning}
+    `;
   }
 
   encryptCheckbox.addEventListener("change", () => {
@@ -128,13 +257,21 @@ export function renderEncodeView(container: HTMLElement): void {
       return;
     }
 
+    const parsed = tryGetContent();
+    if ("error" in parsed) {
+      statusEl.innerHTML = `<div class="status-box error">${
+        parsed.error ? escapeHtml(parsed.error) : "Enter some content, or choose a file, before generating."
+      }</div>`;
+      return;
+    }
+
     generateBtn.disabled = true;
     generateBtn.textContent = "Generating\u2026";
     try {
       const profile = selectedProfile();
       const page = selectedPage();
 
-      const result = await encodeDocument(textArea.value, {
+      const result = await encodeDocument(parsed.content, {
         title: titleInput.value,
         passphrase: encryptCheckbox.checked ? passphraseInput.value : null,
         profile,

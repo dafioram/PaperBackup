@@ -27,7 +27,7 @@ describe("committed example fixture (examples/sample-encoded/)", () => {
 
     expect(session.isReadyToReconstruct()).toBe(true);
     const result = await finishDecode(session, EXAMPLE_PASSPHRASE);
-    expect(new TextDecoder().decode(result.plaintext)).toBe(EXAMPLE_TEXT);
+    expect(new TextDecoder().decode(result.content)).toBe(EXAMPLE_TEXT);
   }, 30000);
 
   it("the committed document.pdf exists and starts with a valid PDF header", () => {
