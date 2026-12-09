@@ -6,15 +6,10 @@ import type { DensityProfile, PageSizeMm, TilePlan } from "./types";
 import { encryptWithPassphrase, sha256 } from "./crypto";
 import { buildTilePlans, randomDocId } from "./protocol";
 import { shardPayloadSizeFor, computeGridLayout } from "./density";
-import { packEnvelope, ContentType } from "./envelope";
+import { packEnvelope, ContentType, Compression } from "./envelope";
+import { compressIfSmaller } from "./compress";
 import type { PageMetadata } from "./render";
 
-/**
- * "text" is UTF-8 encoded automatically. "binary" is used as-is - this is
- * how the Hex/Base64/File input modes all feed the same pipeline: they
- * just parse their respective input format down to raw bytes first (see
- * binaryEncodings.ts), then hand those bytes over as ContentInput.
- */
 export type ContentInput =
   | { kind: "text"; text: string }
   | { kind: "binary"; bytes: Uint8Array; filename?: string };
@@ -24,6 +19,8 @@ export interface EncodeOptions {
   passphrase: string | null; // null/empty = no encryption
   profile: DensityProfile;
   page: PageSizeMm;
+  /** Compress content with deflate when it saves space (default: true). */
+  compress?: boolean;
 }
 
 export interface EncodedPage {
@@ -31,18 +28,50 @@ export interface EncodedPage {
   meta: PageMetadata;
 }
 
+export interface CompressionStats {
+  rawBytes: number;
+  storedBytes: number;
+  compressed: boolean;
+}
+
 export interface EncodeResult {
   pages: EncodedPage[];
   docIdHex: string;
   totalShards: number;
+  compression: CompressionStats;
+}
+
+async function buildEnvelopeBytes(
+  content: ContentInput,
+  compress: boolean,
+): Promise<{ envelopeBytes: Uint8Array; stats: CompressionStats }> {
+  const rawBytes = content.kind === "text" ? new TextEncoder().encode(content.text) : content.bytes;
+  const contentType = content.kind === "text" ? ContentType.TEXT : ContentType.BINARY;
+  const filename = content.kind === "binary" ? (content.filename ?? null) : null;
+
+  const { bytes: storedContent, compressed } = compress
+    ? await compressIfSmaller(rawBytes)
+    : { bytes: rawBytes, compressed: false };
+
+  const envelopeBytes = packEnvelope({
+    contentType,
+    compression: compressed ? Compression.DEFLATE : Compression.NONE,
+    filename,
+    content: storedContent,
+  });
+
+  return {
+    envelopeBytes,
+    stats: {
+      rawBytes: rawBytes.byteLength,
+      storedBytes: storedContent.byteLength,
+      compressed,
+    },
+  };
 }
 
 export async function encodeDocument(content: ContentInput, opts: EncodeOptions): Promise<EncodeResult> {
-  const envelopeBytes = packEnvelope(
-    content.kind === "text"
-      ? { contentType: ContentType.TEXT, filename: null, content: new TextEncoder().encode(content.text) }
-      : { contentType: ContentType.BINARY, filename: content.filename ?? null, content: content.bytes },
-  );
+  const { envelopeBytes, stats } = await buildEnvelopeBytes(content, opts.compress ?? true);
 
   const encrypted = Boolean(opts.passphrase);
   const payload = encrypted ? await encryptWithPassphrase(envelopeBytes, opts.passphrase as string) : envelopeBytes;
@@ -81,14 +110,23 @@ export async function encodeDocument(content: ContentInput, opts: EncodeOptions)
     });
   }
 
-  return { pages, docIdHex, totalShards: tiles.length };
+  return { pages, docIdHex, totalShards: tiles.length, compression: stats };
 }
 
-/** The envelope's exact byte size for a given content input - used by the UI to compute a live page-count estimate without re-running the whole encode pipeline. */
+/** Uncompressed envelope byte size (synchronous fallback). */
 export function envelopeSizeFor(content: ContentInput): number {
   return packEnvelope(
     content.kind === "text"
       ? { contentType: ContentType.TEXT, filename: null, content: new TextEncoder().encode(content.text) }
       : { contentType: ContentType.BINARY, filename: content.filename ?? null, content: content.bytes },
   ).length;
+}
+
+/** Exact post-compression envelope byte size + savings stats for the UI live estimate. */
+export async function estimateEnvelopeSize(
+  content: ContentInput,
+  compress = true,
+): Promise<{ envelopeBytes: number; stats: CompressionStats }> {
+  const { envelopeBytes, stats } = await buildEnvelopeBytes(content, compress);
+  return { envelopeBytes: envelopeBytes.byteLength, stats };
 }

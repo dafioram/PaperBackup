@@ -44,6 +44,7 @@ describe("full pipeline: encode -> render -> decode", () => {
       passphrase: null,
       profile,
       page,
+	  compress: false,
     });
     expect(encoded.pages.length).toBeGreaterThan(1); // exercise real multi-page behavior
 

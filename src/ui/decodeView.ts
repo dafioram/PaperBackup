@@ -1,4 +1,5 @@
 import { DecodeSession, finishDecode, HashMismatchError, type DiagnosticsReport, type TileVisual } from "../core/decode";
+import { analyzeCalibrationImage, type CalibrationReport } from "../core/calibration";
 import { WrongPassphraseError } from "../core/crypto";
 import { unitSquareToQuad } from "../core/homography";
 import { ContentType, InvalidEnvelopeError } from "../core/envelope";
@@ -10,7 +11,7 @@ export function renderDecodeView(container: HTMLElement): void {
       <div class="field">
         <label for="dec-files">Photo, scan, or PDF</label>
         <input type="file" id="dec-files" accept="image/*,application/pdf" multiple />
-        <span class="hint">You can select several files at once - extra pages, or a couple of retry photos of the same page.</span>
+        <span class="hint">Select document pages, retry photos, or a photo/scan of the density test sheet.</span>
       </div>
 
       <div class="button-row">
@@ -59,12 +60,14 @@ export function renderDecodeView(container: HTMLElement): void {
   const resultEl = container.querySelector<HTMLDivElement>("#dec-result")!;
 
   let session = new DecodeSession();
+  let lastCalibration: CalibrationReport | null = null;
   let cameraStream: MediaStream | null = null;
   let cameraLoopHandle: ReturnType<typeof setInterval> | null = null;
   const scratchCanvas = document.createElement("canvas");
 
   function resetAll(): void {
     session = new DecodeSession();
+    lastCalibration = null;
     filesInput.value = "";
     passphraseInput.value = "";
     progressEl.innerHTML = "";
@@ -101,31 +104,57 @@ export function renderDecodeView(container: HTMLElement): void {
     }
   }
 
-  async function feedImageElement(source: CanvasImageSource, width: number, height: number): Promise<number> {
+  function feedPixels(data: Uint8ClampedArray, width: number, height: number, allowCalibration: boolean): number {
+    const added = session.addImage(data, width, height);
+    if (allowCalibration && session.progress().status === "empty") {
+      const cal = analyzeCalibrationImage(data, width, height);
+      if (cal && (!lastCalibration || cal.totalDecoded > lastCalibration.totalDecoded)) {
+        lastCalibration = cal;
+      }
+    }
+    return added;
+  }
+
+  async function feedImageElement(
+    source: CanvasImageSource,
+    width: number,
+    height: number,
+    allowCalibration = false,
+  ): Promise<number> {
     scratchCanvas.width = width;
     scratchCanvas.height = height;
     const ctx = scratchCanvas.getContext("2d")!;
     ctx.drawImage(source, 0, 0, width, height);
     const imageData = ctx.getImageData(0, 0, width, height);
-    return session.addImage(imageData.data, width, height);
+    return feedPixels(imageData.data, width, height, allowCalibration);
   }
 
   async function handleFiles(files: FileList): Promise<void> {
+    lastCalibration = null;
     for (const file of Array.from(files)) {
       if (file.type === "application/pdf") {
         const { rasterizePdf } = await import("../core/pdfImport");
         const buf = await file.arrayBuffer();
         const pages = await rasterizePdf(buf);
         for (const p of pages) {
-          session.addImage(p.data, p.width, p.height);
+          feedPixels(p.data, p.width, p.height, true);
         }
       } else {
         const bitmap = await createImageBitmap(file);
-        await feedImageElement(bitmap, bitmap.width, bitmap.height);
+        await feedImageElement(bitmap, bitmap.width, bitmap.height, true);
         bitmap.close();
       }
     }
-    renderProgress();
+
+    if (session.progress().status === "empty" && lastCalibration) {
+      progressEl.innerHTML = "";
+      statusEl.innerHTML = "";
+      resultEl.innerHTML = "";
+      renderCalibrationPanel(diagnosticsEl, lastCalibration);
+    } else {
+      diagnosticsEl.innerHTML = "";
+      renderProgress();
+    }
   }
 
   async function stopCamera(): Promise<void> {
@@ -152,13 +181,10 @@ export function renderDecodeView(container: HTMLElement): void {
     cameraWrap.hidden = false;
     cameraToggleBtn.textContent = "Hide camera";
 
-    // Continuously sample frames and feed them into the decode session - this is the
-    // "pan the phone over the page" flow: no manual capture button needed, tiles
-    // accumulate automatically as different parts of the page come into view.
     cameraLoopHandle = setInterval(async () => {
       if (!video.videoWidth || !video.videoHeight) return;
       if (session.isReadyToReconstruct()) return;
-      await feedImageElement(video, video.videoWidth, video.videoHeight);
+      await feedImageElement(video, video.videoWidth, video.videoHeight, false);
       renderProgress();
       if (session.isReadyToReconstruct()) {
         await stopCamera();
@@ -180,7 +206,9 @@ export function renderDecodeView(container: HTMLElement): void {
     if (filesInput.files && filesInput.files.length > 0) {
       statusEl.innerHTML = `<div class="status-box">Reading ${filesInput.files.length} file(s)\u2026</div>`;
       handleFiles(filesInput.files)
-        .then(() => (statusEl.innerHTML = ""))
+        .then(() => {
+          if (!lastCalibration) statusEl.innerHTML = "";
+        })
         .catch((err) => {
           statusEl.innerHTML = `<div class="status-box error">Couldn't read one of those files: ${escapeHtml(String(err))}</div>`;
         });
@@ -190,6 +218,12 @@ export function renderDecodeView(container: HTMLElement): void {
   async function runDecode(): Promise<void> {
     resultEl.innerHTML = "";
     diagnosticsEl.innerHTML = "";
+
+    if (session.progress().status === "empty" && lastCalibration) {
+      renderCalibrationPanel(diagnosticsEl, lastCalibration);
+      return;
+    }
+
     if (!session.isReadyToReconstruct()) {
       const p = session.progress();
       if (p.status === "empty") {
@@ -203,7 +237,8 @@ export function renderDecodeView(container: HTMLElement): void {
     decodeBtn.disabled = true;
     try {
       const result = await finishDecode(session, passphraseInput.value || null);
-      statusEl.innerHTML = `<div class="status-box ok">Decoded successfully - checksum verified.</div>`;
+      const compNote = result.compressed ? " (decompressed)" : "";
+      statusEl.innerHTML = `<div class="status-box ok">Decoded successfully${compNote} - checksum verified.</div>`;
 
       const diag = session.getDiagnostics();
       if (diag) {
@@ -274,7 +309,49 @@ export function renderDecodeView(container: HTMLElement): void {
   decodeBtn.addEventListener("click", () => void runDecode());
 }
 
-/** Draws a captured tile crop with a red overlay over every module that disagreed with its known-correct value. */
+function renderCalibrationPanel(container: HTMLElement, report: CalibrationReport): void {
+  const statusClass = report.recommendedProfile ? "ok" : "error";
+  const rowsHtml = report.rows
+    .map((row) => {
+      const cells = row.tiles
+        .map((t) => {
+          if (!t.verified) return `<span style="color:var(--alert)">FAIL</span>`;
+          const pct = t.errorRate !== null ? `${(t.errorRate * 100).toFixed(2)}%` : "OK";
+          return `<span style="color:var(--signal)">${pct}</span>`;
+        })
+        .join(" / ");
+      const badgeColor =
+        row.status === "pass" ? "var(--signal)" : row.status === "marginal" ? "#8a5a00" : "var(--alert)";
+      return `
+        <tr style="border-top:1px solid var(--rule);">
+          <td style="padding:0.4rem 0.5rem;font-weight:600;">Row ${row.spec.rowIndex + 1} (${escapeHtml(row.spec.label)})</td>
+          <td style="padding:0.4rem 0.5rem;font-family:var(--font-mono);font-size:0.82rem;">V${row.spec.qrVersion}/${row.spec.qrEcc} &middot; ${row.moduleSizeMm.toFixed(2)}mm</td>
+          <td style="padding:0.4rem 0.5rem;font-family:var(--font-mono);font-size:0.82rem;">${cells}</td>
+          <td style="padding:0.4rem 0.5rem;font-weight:600;color:${badgeColor};text-transform:uppercase;font-size:0.78rem;">${row.status}</td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  container.innerHTML = `
+    <div class="status-box ${statusClass}">
+      <strong>Density Test Sheet Detected</strong> (${report.totalDecoded}/${report.totalTiles} tiles verified${report.rectified ? ", perspective rectified via corner markers" : ""})
+      <div style="margin-top:0.35rem;">${escapeHtml(report.summary)}</div>
+    </div>
+    <table style="width:100%;border-collapse:collapse;margin-top:0.75rem;font-size:0.86rem;">
+      <thead>
+        <tr style="text-align:left;color:var(--ink-soft);font-size:0.78rem;">
+          <th style="padding:0.35rem 0.5rem;">Row</th>
+          <th style="padding:0.35rem 0.5rem;">Density</th>
+          <th style="padding:0.35rem 0.5rem;">L / C / R bit error rate</th>
+          <th style="padding:0.35rem 0.5rem;">Result</th>
+        </tr>
+      </thead>
+      <tbody>${rowsHtml}</tbody>
+    </table>
+  `;
+}
+
 function renderTileVisualCanvas(visual: TileVisual & { errorRate: number }): HTMLCanvasElement {
   const canvas = document.createElement("canvas");
   canvas.width = visual.crop.width;
@@ -320,7 +397,11 @@ function blockStatusLabel(status: string): string {
   }
 }
 
-function renderDiagnosticsPanel(container: HTMLElement, diag: DiagnosticsReport, worstTiles: (TileVisual & { errorRate: number })[]): void {
+function renderDiagnosticsPanel(
+  container: HTMLElement,
+  diag: DiagnosticsReport,
+  worstTiles: (TileVisual & { errorRate: number })[],
+): void {
   const headline = diag.perfectScan
     ? `Perfect scan: every tile read directly, 0 errors, no redundancy needed.`
     : `Recovered using redundancy: ${diag.worstBlockMarginUsedPct.toFixed(0)}% of the tightest block's error-tolerance budget was used.`;

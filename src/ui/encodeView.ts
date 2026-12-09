@@ -1,6 +1,7 @@
 import { DENSITY_PROFILES, PAGE_SIZES, estimateEncodePlan, computeTileRobustness } from "../core/density";
-import { encodeDocument, envelopeSizeFor, type ContentInput } from "../core/encode";
+import { encodeDocument, estimateEnvelopeSize, type ContentInput } from "../core/encode";
 import { renderPage, mmToPx, type Canvas2DLike } from "../core/render";
+import { renderCalibrationPage, CALIBRATION_DPI } from "../core/calibration";
 import { buildPdf } from "../core/pdfExport";
 import { ENCRYPTION_OVERHEAD_BYTES } from "../core/crypto";
 import { parseHex, parseBase64 } from "../core/binaryEncodings";
@@ -88,6 +89,7 @@ export function renderEncodeView(container: HTMLElement): void {
 
       <div class="button-row">
         <button class="primary" id="enc-generate">Generate pages</button>
+        <button class="secondary" id="enc-calibration">Generate density test sheet</button>
       </div>
 
       <div id="enc-status"></div>
@@ -111,12 +113,13 @@ export function renderEncodeView(container: HTMLElement): void {
   const estimateEl = container.querySelector<HTMLDivElement>("#enc-estimate")!;
   const robustnessEl = container.querySelector<HTMLDivElement>("#enc-robustness")!;
   const generateBtn = container.querySelector<HTMLButtonElement>("#enc-generate")!;
+  const calibrationBtn = container.querySelector<HTMLButtonElement>("#enc-calibration")!;
   const statusEl = container.querySelector<HTMLDivElement>("#enc-status")!;
   const galleryEl = container.querySelector<HTMLDivElement>("#enc-gallery")!;
 
   let selectedFile: { bytes: Uint8Array; name: string } | null = null;
+  let estimateSeq = 0;
 
-  // -- build profile radio options --
   for (const profile of Object.values(DENSITY_PROFILES)) {
     const label = document.createElement("label");
     label.className = "profile-option";
@@ -161,7 +164,7 @@ export function renderEncodeView(container: HTMLElement): void {
       textArea.placeholder = cfg.placeholder;
       textHint.textContent = cfg.hint;
     }
-    updateEstimate();
+    void updateEstimate();
   }
   modeRow.addEventListener("change", updateModeUI);
 
@@ -173,10 +176,9 @@ export function renderEncodeView(container: HTMLElement): void {
       const buf = await file.arrayBuffer();
       selectedFile = { bytes: new Uint8Array(buf), name: file.name };
     }
-    updateEstimate();
+    void updateEstimate();
   });
 
-  /** Parses whatever the current mode's input is into bytes. Never throws - parse failures come back as `{ error }`. */
   function tryGetContent(): ContentResult {
     const mode = selectedMode();
     if (mode === "file") {
@@ -190,7 +192,6 @@ export function renderEncodeView(container: HTMLElement): void {
       const text = textArea.value;
       return { content: { kind: "text", text }, byteLength: new TextEncoder().encode(text).length };
     }
-    // hex or base64
     const raw = textArea.value;
     if (raw.trim().length === 0) return { error: null };
     try {
@@ -201,7 +202,8 @@ export function renderEncodeView(container: HTMLElement): void {
     }
   }
 
-  function updateEstimate(): void {
+  async function updateEstimate(): Promise<void> {
+    const seq = ++estimateSeq;
     const parsed = tryGetContent();
     if ("error" in parsed) {
       estimateEl.innerHTML = "";
@@ -210,14 +212,24 @@ export function renderEncodeView(container: HTMLElement): void {
       return;
     }
 
-    const envelopeLength = envelopeSizeFor(parsed.content);
+    const { envelopeBytes, stats } = await estimateEnvelopeSize(parsed.content, true);
+    if (seq !== estimateSeq) return; // superseded by newer keystroke
+
     const overhead = encryptCheckbox.checked ? ENCRYPTION_OVERHEAD_BYTES : 0;
-    const totalPayloadLength = envelopeLength + overhead;
+    const totalPayloadLength = envelopeBytes + overhead;
     const plan = estimateEncodePlan(totalPayloadLength, selectedProfile(), selectedPage());
     const redundancyPct = plan.totalDataShards > 0 ? Math.round((plan.totalParityShards / plan.totalDataShards) * 100) : 0;
 
+    const savedPct =
+      stats.compressed && stats.rawBytes > 0
+        ? Math.round(((stats.rawBytes - stats.storedBytes) / stats.rawBytes) * 100)
+        : 0;
+    const sizeStat = stats.compressed
+      ? `<div class="stat"><span class="value">${stats.storedBytes.toLocaleString()} B</span><span class="label">compressed from ${stats.rawBytes.toLocaleString()} B (${savedPct}% saved)</span></div>`
+      : `<div class="stat"><span class="value">${parsed.byteLength.toLocaleString()} B</span><span class="label">input data</span></div>`;
+
     estimateEl.innerHTML = `
-      <div class="stat"><span class="value">${parsed.byteLength.toLocaleString()} B</span><span class="label">input data</span></div>
+      ${sizeStat}
       <div class="stat"><span class="value">${plan.pageCount}</span><span class="label">page${plan.pageCount === 1 ? "" : "s"}</span></div>
       <div class="stat"><span class="value">${plan.totalShards}</span><span class="label">QR tiles (${plan.totalDataShards} data + ${plan.totalParityShards} parity)</span></div>
       <div class="stat"><span class="value">${redundancyPct}%</span><span class="label">redundancy</span></div>
@@ -241,12 +253,12 @@ export function renderEncodeView(container: HTMLElement): void {
 
   encryptCheckbox.addEventListener("change", () => {
     passphraseField.hidden = !encryptCheckbox.checked;
-    updateEstimate();
+    void updateEstimate();
   });
-  textArea.addEventListener("input", updateEstimate);
-  pageSizeSelect.addEventListener("change", updateEstimate);
-  profileOptionsEl.addEventListener("change", updateEstimate);
-  updateEstimate();
+  textArea.addEventListener("input", () => void updateEstimate());
+  pageSizeSelect.addEventListener("change", () => void updateEstimate());
+  profileOptionsEl.addEventListener("change", () => void updateEstimate());
+  void updateEstimate();
 
   generateBtn.addEventListener("click", async () => {
     statusEl.innerHTML = "";
@@ -325,7 +337,10 @@ export function renderEncodeView(container: HTMLElement): void {
       pdfLink.href = pdfUrl;
       pdfLink.download = `paper-backup-${result.docIdHex}.pdf`;
       pdfLink.className = "primary";
-      pdfLink.setAttribute("style", "display:inline-block;padding:0.65rem 1.2rem;border-radius:5px;background:var(--signal);color:#fff;text-decoration:none;font-weight:600;");
+      pdfLink.setAttribute(
+        "style",
+        "display:inline-block;padding:0.65rem 1.2rem;border-radius:5px;background:var(--signal);color:#fff;text-decoration:none;font-weight:600;",
+      );
       pdfLink.textContent = `Download all ${result.pages.length} pages as PDF`;
       pdfRow.appendChild(pdfLink);
       statusEl.appendChild(pdfRow);
@@ -335,6 +350,69 @@ export function renderEncodeView(container: HTMLElement): void {
     } finally {
       generateBtn.disabled = false;
       generateBtn.textContent = "Generate pages";
+    }
+  });
+
+  calibrationBtn.addEventListener("click", async () => {
+    statusEl.innerHTML = "";
+    galleryEl.innerHTML = "";
+    calibrationBtn.disabled = true;
+    calibrationBtn.textContent = "Generating test sheet\u2026";
+    try {
+      const page = selectedPage();
+      const canvas = document.createElement("canvas");
+      canvas.width = mmToPx(page.widthMm, CALIBRATION_DPI);
+      canvas.height = mmToPx(page.heightMm, CALIBRATION_DPI);
+      const ctx = canvas.getContext("2d")!;
+      renderCalibrationPage(ctx as unknown as Canvas2DLike, page);
+
+      const blob: Blob = await new Promise((resolve, reject) =>
+        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("canvas.toBlob failed"))), "image/png"),
+      );
+      const pngBytes = new Uint8Array(await blob.arrayBuffer());
+      const pngUrl = URL.createObjectURL(blob);
+
+      const pdfBytes = await buildPdf([pngBytes], page);
+      const pdfBlob = new Blob([pdfBytes as unknown as BlobPart], { type: "application/pdf" });
+      const pdfUrl = URL.createObjectURL(pdfBlob);
+
+      statusEl.innerHTML = `<div class="status-box ok">Density test sheet ready (${page.label}, 600 DPI). Print at <strong>Actual Size</strong>, photograph or scan the printout, and upload it in the <strong>Decode</strong> tab to measure your printer &amp; camera's exact limit.</div>`;
+      const pdfRow = document.createElement("div");
+      pdfRow.className = "button-row";
+      pdfRow.style.marginTop = "0.75rem";
+      const pdfLink = document.createElement("a");
+      pdfLink.href = pdfUrl;
+      pdfLink.download = `paper-backup-density-test-${page.id}.pdf`;
+      pdfLink.setAttribute(
+        "style",
+        "display:inline-block;padding:0.65rem 1.2rem;border-radius:5px;background:var(--signal);color:#fff;text-decoration:none;font-weight:600;",
+      );
+      pdfLink.textContent = "Download test sheet PDF";
+      pdfRow.appendChild(pdfLink);
+      statusEl.appendChild(pdfRow);
+
+      const card = document.createElement("div");
+      card.className = "page-card";
+      const img = document.createElement("img");
+      img.src = pngUrl;
+      img.alt = "Density calibration test sheet";
+      const footerRow = document.createElement("div");
+      footerRow.className = "page-card-footer";
+      const label = document.createElement("span");
+      label.textContent = "Density test sheet (6 rows × 3 columns)";
+      const downloadLink = document.createElement("a");
+      downloadLink.href = pngUrl;
+      downloadLink.download = `paper-backup-density-test-${page.id}.png`;
+      downloadLink.textContent = "Download PNG";
+      footerRow.append(label, downloadLink);
+      card.append(img, footerRow);
+      galleryEl.appendChild(card);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      statusEl.innerHTML = `<div class="status-box error">Couldn't generate test sheet: ${escapeHtml(message)}</div>`;
+    } finally {
+      calibrationBtn.disabled = false;
+      calibrationBtn.textContent = "Generate density test sheet";
     }
   });
 }

@@ -1,32 +1,17 @@
 // Decode-side orchestration.
 //
-// Locating tiles in an image happens two ways, tried together:
+// Locating tiles in an image happens three ways, combined:
 //
-//  1. Known-grid slicing: this app only ever produces 6 possible page
-//     layouts (3 density profiles x 2 page sizes), each with an exact,
-//     precomputed grid of cell positions. For a fairly flat, page-filling
-//     image (our own generated PNG, a PDF render, a decent scan, or a
-//     careful whole-page phone photo) we try all 6 known layouts, slice
-//     the image into that layout's cells, and decode each cell on its
-//     own - one QR per crop, which is what jsQR is actually good at (it
-//     gets confused and finds nothing at all when 2+ symbols are visible
-//     in the same call). The layout that decodes the most cells wins.
+//  1. Fiducial perspective rectification: if the 4 corner fiducial targets
+//     are visible, warp the skewed/rotated photo back into a flat, upright
+//     page and slice it with the exact known grid.
 //
-//  2. Sparse fallback: for a close-up live-scan frame that only shows a
-//     handful of tiles and doesn't match any full-page aspect ratio, fall
-//     through to qrTile's blank-and-retry scanner.
+//  2. Direct known-grid slicing: for flat, page-filling images (direct PNGs,
+//     PDF renders, flatbed scans, or legacy pages printed without fiducials),
+//     try all 6 known layouts (3 density profiles x 2 page sizes) directly.
 //
-// Neither of these corrects for a rotated or keystoned photo - see
-// README.md's "Known limitations" section. Both assume a reasonably flat,
-// reasonably page-filling capture.
-//
-// Every successfully-located tile also gets a bit-level error map (see
-// errorMap.ts): since we know the tile's exact decoded bytes, we
-// re-render the ideal module grid ourselves and diff it against what was
-// actually captured. That's a real, measured error rate - not an
-// estimate - and exactly which modules disagreed, which is what powers
-// the "red pixel" diagnostic view and the "N% of error budget used"
-// reporting in the UI.
+//  3. Sparse fallback: for close-up live-scan frames that only show a handful
+//     of tiles, fall through to qrTile's blank-and-retry scanner.
 
 import jsQR from "jsqr";
 import { scanAllQrCodes, cropRgba } from "./qrTile";
@@ -34,15 +19,13 @@ import { unpackTileHeader, TILE_HEADER_BYTES, deriveBlockDataCount, reconstructB
 import { DENSITY_PROFILES, PAGE_SIZES, LAYOUT, computeGridLayout } from "./density";
 import { decryptWithPassphrase, sha256, WrongPassphraseError } from "./crypto";
 import { computeErrorMap, type ErrorMapResult, type ModulePosition } from "./errorMap";
-import { unpackEnvelope, type ContentTypeValue } from "./envelope";
+import { unpackEnvelope, Compression, type ContentTypeValue } from "./envelope";
+import { inflateBytes } from "./compress";
+import { findFiducials, rectifyPage } from "./fiducials";
 import type { Quad } from "./homography";
 import type { QrEccLevel } from "./qrCapacity";
-import type { TileHeader } from "./types";
+import type { TileHeader, PageSizeMm } from "./types";
 
-// Every profile uses a distinct QR version, so a decoded symbol's reported
-// version unambiguously tells us which ECC level it must have used - even
-// on the sparse (close-up) scanning path, which doesn't otherwise know
-// which profile produced the tile it just found.
 const VERSION_TO_ECC = new Map<number, QrEccLevel>(
   Object.values(DENSITY_PROFILES).map((p) => [p.qrVersion, p.qrEcc]),
 );
@@ -79,11 +62,6 @@ function unpackIfValid(bytes: Uint8Array): { header: TileHeader; shardData: Uint
   }
 }
 
-/**
- * Best-effort diagnostics: never lets a diagnostics failure (e.g. a
- * degenerate/near-singular homography from a barely-valid detection)
- * break the actual decode, which only needs header+shardData.
- */
 function tryComputeDiagnostics(
   crop: { data: Uint8ClampedArray; width: number; height: number },
   quad: Quad,
@@ -121,6 +99,60 @@ function tryComputeDiagnostics(
 
 const ASPECT_RATIO_TOLERANCE = 0.15;
 
+function locateTilesForPage(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  page: PageSizeMm,
+): LocatedTile[] {
+  const pxPerMm = width / page.widthMm;
+  let best: LocatedTile[] = [];
+
+  for (const profile of Object.values(DENSITY_PROFILES)) {
+    const grid = computeGridLayout(profile, page);
+    const cellPx = Math.round(profile.tileSizeMm * pxPerMm);
+    const marginPx = Math.round(LAYOUT.marginMm * pxPerMm);
+    const headerPx = Math.round(LAYOUT.headerStripMm * pxPerMm);
+    const originX = marginPx;
+    const originY = marginPx + headerPx;
+
+    const found: LocatedTile[] = [];
+    for (let row = 0; row < grid.rows; row++) {
+      for (let col = 0; col < grid.cols; col++) {
+        const cx = originX + col * cellPx;
+        const cy = originY + row * cellPx;
+        if (cx + cellPx > width || cy + cellPx > height) continue;
+        const crop = cropRgba(rgba, width, height, cx, cy, cellPx, cellPx);
+        if (crop.width < 21 || crop.height < 21) continue;
+        const result = jsQR(crop.data, crop.width, crop.height, { inversionAttempts: "dontInvert" });
+        if (!result) continue;
+        const decodedBytes = new Uint8Array(result.binaryData);
+        const parsed = unpackIfValid(decodedBytes);
+        if (!parsed) continue;
+
+        const quad: Quad = {
+          topLeft: result.location.topLeftCorner,
+          topRight: result.location.topRightCorner,
+          bottomRight: result.location.bottomRightCorner,
+          bottomLeft: result.location.bottomLeftCorner,
+        };
+        const diagnostics = tryComputeDiagnostics(
+          crop,
+          quad,
+          decodedBytes,
+          profile.qrVersion,
+          profile.qrEcc,
+          parsed.header.blockIndex,
+          parsed.header.localShardIndex,
+        );
+        found.push({ ...parsed, ...diagnostics });
+      }
+    }
+    if (found.length > best.length) best = found;
+  }
+  return best;
+}
+
 export function locateTilesByKnownGrid(rgba: Uint8ClampedArray, width: number, height: number): LocatedTile[] {
   const imageAspect = width / height;
   let best: LocatedTile[] = [];
@@ -128,79 +160,70 @@ export function locateTilesByKnownGrid(rgba: Uint8ClampedArray, width: number, h
   for (const page of Object.values(PAGE_SIZES)) {
     const pageAspect = page.widthMm / page.heightMm;
     if (Math.abs(imageAspect - pageAspect) / pageAspect > ASPECT_RATIO_TOLERANCE) continue;
-
-    // Self-calibrate to whatever resolution the input image actually is,
-    // rather than assuming it was rendered at the profile's nominal DPI -
-    // a photo's pixel dimensions have nothing to do with print DPI.
-    const pxPerMm = width / page.widthMm;
-
-    for (const profile of Object.values(DENSITY_PROFILES)) {
-      const grid = computeGridLayout(profile, page);
-      const cellPx = Math.round(profile.tileSizeMm * pxPerMm);
-      const marginPx = Math.round(LAYOUT.marginMm * pxPerMm);
-      const headerPx = Math.round(LAYOUT.headerStripMm * pxPerMm);
-      const originX = marginPx;
-      const originY = marginPx + headerPx;
-
-      const found: LocatedTile[] = [];
-      for (let row = 0; row < grid.rows; row++) {
-        for (let col = 0; col < grid.cols; col++) {
-          const cx = originX + col * cellPx;
-          const cy = originY + row * cellPx;
-          if (cx + cellPx > width || cy + cellPx > height) continue;
-          const crop = cropRgba(rgba, width, height, cx, cy, cellPx, cellPx);
-          if (crop.width < 21 || crop.height < 21) continue; // smaller than any valid QR
-          const result = jsQR(crop.data, crop.width, crop.height, { inversionAttempts: "dontInvert" });
-          if (!result) continue;
-          const decodedBytes = new Uint8Array(result.binaryData);
-          const parsed = unpackIfValid(decodedBytes);
-          if (!parsed) continue;
-
-          const quad: Quad = {
-            topLeft: result.location.topLeftCorner,
-            topRight: result.location.topRightCorner,
-            bottomRight: result.location.bottomRightCorner,
-            bottomLeft: result.location.bottomLeftCorner,
-          };
-          const diagnostics = tryComputeDiagnostics(
-            crop,
-            quad,
-            decodedBytes,
-            profile.qrVersion,
-            profile.qrEcc,
-            parsed.header.blockIndex,
-            parsed.header.localShardIndex,
-          );
-          found.push({ ...parsed, ...diagnostics });
-        }
-      }
-      if (found.length > best.length) best = found;
-    }
+    const found = locateTilesForPage(rgba, width, height, page);
+    if (found.length > best.length) best = found;
   }
   return best;
 }
 
-/** Tries known-grid slicing (whole-page images) and sparse scanning (close-up frames), merges results. */
+/**
+ * Tries fiducial perspective rectification (if 4 corner fiducials are found),
+ * direct known-grid slicing, and sparse scanning, then merges all unique tiles.
+ */
 export function locateAllTiles(rgba: Uint8ClampedArray, width: number, height: number): LocatedTile[] {
-  const gridTiles = locateTilesByKnownGrid(rgba, width, height);
+  const directGridTiles = locateTilesByKnownGrid(rgba, width, height);
+
+  // If 4 corner fiducials are present, rectify angled/rotated photos into a flat page
+  let rectifiedTiles: LocatedTile[] = [];
+  const quad = findFiducials(rgba, width, height);
+  if (quad) {
+    // Order candidate page sizes by how closely their aspect ratio matches the detected quad
+    const avgW =
+      (Math.hypot(quad.topRight.x - quad.topLeft.x, quad.topRight.y - quad.topLeft.y) +
+        Math.hypot(quad.bottomRight.x - quad.bottomLeft.x, quad.bottomRight.y - quad.bottomLeft.y)) /
+      2;
+    const avgH =
+      (Math.hypot(quad.bottomLeft.x - quad.topLeft.x, quad.bottomLeft.y - quad.topLeft.y) +
+        Math.hypot(quad.bottomRight.x - quad.topRight.x, quad.bottomRight.y - quad.topRight.y)) /
+      2;
+    const quadAspect = avgH > 0 ? avgW / avgH : 0.75;
+    const orderedPages = [...Object.values(PAGE_SIZES)].sort(
+      (a, b) => Math.abs(a.widthMm / a.heightMm - quadAspect) - Math.abs(b.widthMm / b.heightMm - quadAspect),
+    );
+
+    for (const page of orderedPages) {
+      const rect = rectifyPage(rgba, width, height, quad, page);
+      const found = locateTilesForPage(rect.data, rect.width, rect.height, page);
+      if (found.length > rectifiedTiles.length) rectifiedTiles = found;
+      // If the best-matching page size already decoded a strong batch of tiles, skip the other
+      if (rectifiedTiles.length >= 4) break;
+    }
+  }
 
   const sparse: LocatedTile[] = [];
   for (const scanned of scanAllQrCodes(rgba, width, height)) {
     const parsed = unpackIfValid(scanned.bytes);
     if (!parsed) continue;
 
-    // scanned.location corners are in full-image coordinates; crop a small
-    // margin around them and re-express the quad in the crop's own local
-    // coordinate space for the homography.
-    const xs = [scanned.location.topLeftCorner.x, scanned.location.topRightCorner.x, scanned.location.bottomLeftCorner.x, scanned.location.bottomRightCorner.x];
-    const ys = [scanned.location.topLeftCorner.y, scanned.location.topRightCorner.y, scanned.location.bottomLeftCorner.y, scanned.location.bottomRightCorner.y];
+    const xs = [
+      scanned.location.topLeftCorner.x,
+      scanned.location.topRightCorner.x,
+      scanned.location.bottomLeftCorner.x,
+      scanned.location.bottomRightCorner.x,
+    ];
+    const ys = [
+      scanned.location.topLeftCorner.y,
+      scanned.location.topRightCorner.y,
+      scanned.location.bottomLeftCorner.y,
+      scanned.location.bottomRightCorner.y,
+    ];
     const pad = 6;
     const minX = Math.max(0, Math.floor(Math.min(...xs)) - pad);
     const minY = Math.max(0, Math.floor(Math.min(...ys)) - pad);
     const maxX = Math.min(width, Math.ceil(Math.max(...xs)) + pad);
     const maxY = Math.min(height, Math.ceil(Math.max(...ys)) + pad);
     const crop = cropRgba(rgba, width, height, minX, minY, maxX - minX, maxY - minY);
-    const quad: Quad = {
+    const tileQuad: Quad = {
       topLeft: { x: scanned.location.topLeftCorner.x - minX, y: scanned.location.topLeftCorner.y - minY },
       topRight: { x: scanned.location.topRightCorner.x - minX, y: scanned.location.topRightCorner.y - minY },
       bottomRight: { x: scanned.location.bottomRightCorner.x - minX, y: scanned.location.bottomRightCorner.y - minY },
@@ -209,7 +232,7 @@ export function locateAllTiles(rgba: Uint8ClampedArray, width: number, height: n
 
     const diagnostics = tryComputeDiagnostics(
       crop,
-      quad,
+      tileQuad,
       scanned.bytes,
       scanned.version,
       VERSION_TO_ECC.get(scanned.version),
@@ -219,8 +242,12 @@ export function locateAllTiles(rgba: Uint8ClampedArray, width: number, height: n
     sparse.push({ ...parsed, ...diagnostics });
   }
 
+  // Prefer whichever full-page path found more tiles, then merge any additional tiles from the other paths
+  const primary = rectifiedTiles.length >= directGridTiles.length ? rectifiedTiles : directGridTiles;
+  const secondary = rectifiedTiles.length >= directGridTiles.length ? directGridTiles : rectifiedTiles;
+
   const merged = new Map<string, LocatedTile>();
-  for (const t of [...gridTiles, ...sparse]) {
+  for (const t of [...sparse, ...secondary, ...primary]) {
     merged.set(`${t.header.docId}:${t.header.blockIndex}:${t.header.localShardIndex}`, t);
   }
   return [...merged.values()];
@@ -247,18 +274,14 @@ export interface BlockStats {
   m: number;
   n: number;
   received: number;
-  /** How many of the k ORIGINAL data-tile positions were missing and had to be reconstructed via parity. */
   dataShardsMissing: number;
-  /** How many more shards could still be lost and this block would still succeed (only meaningful once received >= k). */
   spareShards: number;
   status: "incomplete" | "perfect" | "recovered" | "at-limit";
 }
 
 export interface DiagnosticsReport {
   blocks: BlockStats[];
-  /** No block needed any erasure recovery - every data tile was read directly. */
   perfectScan: boolean;
-  /** Highest (dataShardsMissing / m) across all blocks, as a percentage - how close the tightest block came to failing. */
   worstBlockMarginUsedPct: number;
   totalTilesRead: number;
   totalTilesPossible: number;
@@ -268,14 +291,6 @@ export interface DiagnosticsReport {
   worstTileBitErrorRate: number;
 }
 
-/**
- * Accumulates tiles across as many images/frames as it's fed (one photo,
- * several photos, every page of a PDF, live camera frames - doesn't
- * matter), and reconstructs the original payload once enough shards from
- * every erasure-coding block have been seen. Tiles from a different docId
- * than the first one seen are ignored, so scanning two unrelated
- * documents in one session can't cross-contaminate the result.
- */
 export class DecodeSession {
   private docId: number | null = null;
   private sampleHeader: TileHeader | null = null;
@@ -287,7 +302,6 @@ export class DecodeSession {
   private visualsByKey = new Map<string, TileVisual & { errorRate: number }>();
   private static readonly MAX_RETAINED_VISUALS = 30;
 
-  /** Feeds one image's worth of pixels in; returns how many *new* tiles it contributed. */
   addImage(rgba: Uint8ClampedArray, width: number, height: number): number {
     const tiles = locateAllTiles(rgba, width, height);
     let added = 0;
@@ -366,7 +380,6 @@ export class DecodeSession {
     return p.status === "collecting" && p.blocksComplete === p.blocksTotal;
   }
 
-  /** Per-block and aggregate shard-margin + bit-error statistics. Meaningful any time after the first tile arrives. */
   getDiagnostics(): DiagnosticsReport | null {
     if (!this.sampleHeader) return null;
     const sample = this.sampleHeader;
@@ -402,8 +415,10 @@ export class DecodeSession {
 
     const allErrorStats = [...this.errorStatsByKey.values()];
     const tilesWithBitErrors = allErrorStats.filter((s) => s.mismatchedModules > 0).length;
-    const averageBitErrorRate = allErrorStats.length > 0 ? allErrorStats.reduce((sum, s) => sum + s.errorRate, 0) / allErrorStats.length : 0;
-    const worstTileBitErrorRate = allErrorStats.length > 0 ? Math.max(...allErrorStats.map((s) => s.errorRate)) : 0;
+    const averageBitErrorRate =
+      allErrorStats.length > 0 ? allErrorStats.reduce((sum, s) => sum + s.errorRate, 0) / allErrorStats.length : 0;
+    const worstTileBitErrorRate =
+      allErrorStats.length > 0 ? Math.max(...allErrorStats.map((s) => s.errorRate)) : 0;
 
     return {
       blocks,
@@ -418,12 +433,10 @@ export class DecodeSession {
     };
   }
 
-  /** The tiles with the highest measured bit-error rate, for a "here's what was corrected" visualization. */
   getWorstTiles(limit = 8): (TileVisual & { errorRate: number })[] {
     return [...this.visualsByKey.values()].sort((a, b) => b.errorRate - a.errorRate).slice(0, limit);
   }
 
-  /** Reconstructs the ciphertext (or plaintext, if the document wasn't encrypted). Does NOT verify the checksum - see finishDecode. */
   reconstructCiphertext(): { bytes: Uint8Array; encrypted: boolean } {
     if (!this.sampleHeader) throw new Error("No tiles collected yet");
     const sample = this.sampleHeader;
@@ -456,14 +469,9 @@ export interface FinishDecodeResult {
   contentType: ContentTypeValue;
   filename: string | null;
   content: Uint8Array;
+  compressed: boolean;
 }
 
-/**
- * Verifies the reconstructed ciphertext's checksum, decrypts (if needed)
- * with the given passphrase, then unwraps the content envelope to
- * recover the content type/filename/bytes. Call only once
- * `session.isReadyToReconstruct()`.
- */
 export async function finishDecode(session: DecodeSession, passphrase: string | null): Promise<FinishDecodeResult> {
   const { bytes, encrypted } = session.reconstructCiphertext();
   const expectedPrefix = session.getExpectedHashPrefix();
@@ -488,7 +496,9 @@ export async function finishDecode(session: DecodeSession, passphrase: string | 
   }
 
   const envelope = unpackEnvelope(envelopeBytes);
-  return { contentType: envelope.contentType, filename: envelope.filename, content: envelope.content };
+  const compressed = envelope.compression === Compression.DEFLATE;
+  const content = compressed ? await inflateBytes(envelope.content) : envelope.content;
+  return { contentType: envelope.contentType, filename: envelope.filename, content, compressed };
 }
 
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {

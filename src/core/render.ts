@@ -1,14 +1,14 @@
-// Renders one page (a grid of QR tiles + a human-readable header/footer)
-// onto a 2D canvas context. Written against the standard Canvas2D API
-// subset (fillRect/fillText/strokeRect/etc.) so the exact same function
-// works with a browser <canvas> and with node-canvas in tests - there's
-// nothing browser-specific here.
+// Renders one page (corner fiducials + a grid of QR tiles + a human-readable
+// header/footer) onto a 2D canvas context. Written against the standard
+// Canvas2D API subset (fillRect/fillText/strokeRect/etc.) so the exact same
+// function works with a browser <canvas> and with node-canvas in tests.
 
 import type { DensityProfile, PageSizeMm, TilePlan } from "./types";
 import { encodeQrModules } from "./qrTile";
 import { packTileHeader } from "./protocol";
 import { LAYOUT, computeGridLayout } from "./density";
 import { qrModuleCount } from "./qrCapacity";
+import { drawFiducials } from "./fiducials";
 
 // Minimal structural type so this file doesn't depend on lib.dom (keeps it
 // usable from node-canvas, whose context isn't literally a DOM CanvasRenderingContext2D).
@@ -41,11 +41,14 @@ export function mmToPx(mm: number, dpi: number): number {
   return Math.round((mm * dpi) / 25.4);
 }
 
+/** Horizontal inset for header/footer text so it stays clear of the corner fiducials. */
+const HEADER_FOOTER_INSET_MM = 16;
+
 /**
- * Draws one full page: header strip, a grid of QR tiles (each tile's
- * bytes = packed header + shard payload), and a footer strip with a
- * physical-scale calibration ruler. `tiles` must have length <=
- * tilesPerPage for this profile/page combination.
+ * Draws one full page: four corner fiducials (for automatic perspective
+ * rectification), header strip, a grid of QR tiles (each tile's bytes =
+ * packed header + shard payload), and a footer strip with a physical-scale
+ * calibration ruler. `tiles` must have length <= tilesPerPage.
  */
 export function renderPage(
   ctx: Canvas2DLike,
@@ -64,27 +67,37 @@ export function renderPage(
   ctx.fillStyle = "#000000";
   ctx.strokeStyle = "#000000";
 
+  drawFiducials(ctx, page, dpi);
+
   const marginPx = mmToPx(LAYOUT.marginMm, dpi);
+  const textInsetPx = mmToPx(HEADER_FOOTER_INSET_MM, dpi);
   const headerPx = mmToPx(LAYOUT.headerStripMm, dpi);
   const footerPx = mmToPx(LAYOUT.footerStripMm, dpi);
 
-  drawHeader(ctx, meta, marginPx, pageWidthPx, headerPx);
+  drawHeader(ctx, meta, textInsetPx, marginPx, pageWidthPx, headerPx);
   drawGrid(ctx, tiles, profile, page, dpi, marginPx, headerPx);
-  drawFooter(ctx, meta, marginPx, pageWidthPx, pageHeightPx, footerPx, dpi);
+  drawFooter(ctx, meta, textInsetPx, marginPx, pageWidthPx, pageHeightPx, footerPx, dpi);
 }
 
-function drawHeader(ctx: Canvas2DLike, meta: PageMetadata, marginPx: number, pageWidthPx: number, headerPx: number): void {
+function drawHeader(
+  ctx: Canvas2DLike,
+  meta: PageMetadata,
+  textInsetPx: number,
+  marginPx: number,
+  pageWidthPx: number,
+  headerPx: number,
+): void {
   ctx.textAlign = "left";
   ctx.textBaseline = "alphabetic";
   ctx.font = "bold 16px sans-serif";
-  ctx.fillText(meta.title || "Untitled document", marginPx, marginPx + headerPx * 0.45);
+  ctx.fillText(meta.title || "Untitled document", textInsetPx, marginPx + headerPx * 0.45);
 
   ctx.font = "12px sans-serif";
   const pageLabel = `Page ${meta.pageIndex + 1} of ${meta.pageCount}`;
-  ctx.fillText(pageLabel, marginPx, marginPx + headerPx * 0.8);
+  ctx.fillText(pageLabel, textInsetPx, marginPx + headerPx * 0.8);
 
   ctx.textAlign = "right";
-  ctx.fillText(`${meta.profileLabel}  ·  ${meta.dateIso}`, pageWidthPx - marginPx, marginPx + headerPx * 0.8);
+  ctx.fillText(`${meta.profileLabel}  ·  ${meta.dateIso}`, pageWidthPx - textInsetPx, marginPx + headerPx * 0.8);
   ctx.textAlign = "left";
 }
 
@@ -138,6 +151,7 @@ function drawGrid(
 function drawFooter(
   ctx: Canvas2DLike,
   meta: PageMetadata,
+  textInsetPx: number,
   marginPx: number,
   pageWidthPx: number,
   pageHeightPx: number,
@@ -145,7 +159,7 @@ function drawFooter(
   dpi: number,
 ): void {
   const rulerY = pageHeightPx - marginPx - footerPx * 0.35;
-  const rulerStartX = marginPx;
+  const rulerStartX = textInsetPx;
   const rulerLengthMm = 20;
   const rulerEndX = rulerStartX + mmToPx(rulerLengthMm, dpi);
 
@@ -164,9 +178,13 @@ function drawFooter(
   }
   ctx.font = "9px sans-serif";
   ctx.textAlign = "left";
-  ctx.fillText(`${rulerLengthMm}mm scale reference - if printed to size, this line measures exactly 20mm`, rulerStartX, rulerY + footerPx * 0.4);
+  ctx.fillText(
+    `${rulerLengthMm}mm scale reference - if printed to size, this line measures exactly 20mm`,
+    rulerStartX,
+    rulerY + footerPx * 0.4,
+  );
 
   ctx.textAlign = "right";
-  ctx.fillText(`doc ${meta.docIdHex}`, pageWidthPx - marginPx, rulerY + footerPx * 0.4);
+  ctx.fillText(`doc ${meta.docIdHex}`, pageWidthPx - textInsetPx, rulerY + footerPx * 0.4);
   ctx.textAlign = "left";
 }
