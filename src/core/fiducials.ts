@@ -1,25 +1,23 @@
-// Corner fiducial markers + perspective rectification.
+// Corner fiducial markers, perspective rectification, and blob-based
+// QR region detection (for photos with desk margins, clipped corners,
+// or close-up/medium-zoom live camera frames).
 //
 // Every rendered page carries four 7x7 concentric-square targets (1:1:3:1:1
-// dark:light:dark:light:dark ratio, the same geometry as QR finder patterns)
-// centered 8.5mm from each page corner. They are 7.0mm wide - roughly 2x to
-// 5x larger than any QR tile's finder pattern - so the detector can cleanly
-// separate page corners from QR tiles even on densely packed archival pages.
-//
-// A small orientation square sits directly below the top-left fiducial at
-// (8.5mm, 15.0mm), allowing the rectifier to automatically detect and undo
-// 90/180/270-degree rotations in addition to arbitrary perspective skew.
+// dark:light:dark:light:dark ratio) centered 13.5mm from each page edge
+// (outer edge 10.0mm from paper edge, safely inside printer unprintable
+// margins). A small orientation square sits to the right of the top-left
+// fiducial at (20.5mm, 13.5mm) to auto-detect 90/180/270-degree rotations.
 
 import { unitSquareToQuad, type Point, type Quad } from "./homography";
 import type { PageSizeMm } from "./types";
 import type { Canvas2DLike } from "./render";
 
 /** Center distance of each corner fiducial from the nearest page edges (mm). */
-export const FIDUCIAL_INSET_MM = 8.5;
+export const FIDUCIAL_INSET_MM = 13.5;
 /** Outer width & height of each 7x7 corner fiducial target (mm). */
 export const FIDUCIAL_SIZE_MM = 7.0;
-/** Center Y offset of the top-left orientation dot below the top edge (mm). */
-export const ORIENTATION_DOT_Y_MM = 15.0;
+/** Center X offset of the top-left orientation dot from the left edge (mm). */
+export const ORIENTATION_DOT_X_MM = 20.5;
 /** Width & height of the top-left orientation dot (mm). */
 export const ORIENTATION_DOT_SIZE_MM = 2.4;
 
@@ -27,21 +25,17 @@ function mmToPx(mm: number, dpi: number): number {
   return Math.round((mm * dpi) / 25.4);
 }
 
-/** Draws a single 7x7 concentric 1:1:3:1:1 square centered at (cx, cy). */
 function drawConcentricTarget(ctx: Canvas2DLike, cx: number, cy: number, sizePx: number): void {
   const unit = sizePx / 7;
   const x0 = cx - sizePx / 2;
   const y0 = cy - sizePx / 2;
 
-  // Quiet zone + outer black 7x7
   ctx.fillStyle = "#000000";
   ctx.fillRect(x0, y0, sizePx, sizePx);
 
-  // Inner white 5x5
   ctx.fillStyle = "#ffffff";
   ctx.fillRect(x0 + unit, y0 + unit, unit * 5, unit * 5);
 
-  // Center black 3x3
   ctx.fillStyle = "#000000";
   ctx.fillRect(x0 + unit * 2, y0 + unit * 2, unit * 3, unit * 3);
 }
@@ -64,26 +58,18 @@ export function drawFiducials(ctx: Canvas2DLike, page: PageSizeMm, dpi: number):
     drawConcentricTarget(ctx, cx, cy, sizePx);
   }
 
-  // Orientation dot directly below top-left fiducial
+  // Orientation dot directly to the right of the top-left fiducial
   const dotSize = Math.max(5, mmToPx(ORIENTATION_DOT_SIZE_MM, dpi));
-  const dotCx = insetPx;
-  const dotCy = mmToPx(ORIENTATION_DOT_Y_MM, dpi);
+  const dotCx = mmToPx(ORIENTATION_DOT_X_MM, dpi);
+  const dotCy = insetPx;
   ctx.fillStyle = "#000000";
   ctx.fillRect(dotCx - dotSize / 2, dotCy - dotSize / 2, dotSize, dotSize);
 }
 
 // ---------------------------------------------------------------------------
-// Detection
+// Shared grayscale + adaptive binarization helpers
 // ---------------------------------------------------------------------------
 
-interface Candidate {
-  x: number;
-  y: number;
-  size: number;
-  hits: number;
-}
-
-/** Downsamples RGBA to grayscale (0..255) with max dimension <= maxDim. */
 function downsampleGray(
   rgba: Uint8ClampedArray,
   width: number,
@@ -107,7 +93,6 @@ function downsampleGray(
   return { gray, w, h, scale };
 }
 
-/** Local adaptive binarization via an integral image (handles uneven lighting/shadows). */
 function adaptiveBinarize(gray: Uint8Array, w: number, h: number): Uint8Array {
   const integral = new Float64Array((w + 1) * (h + 1));
   for (let y = 0; y < h; y++) {
@@ -119,7 +104,7 @@ function adaptiveBinarize(gray: Uint8Array, w: number, h: number): Uint8Array {
   }
 
   const radius = Math.max(12, Math.round(Math.min(w, h) * 0.04));
-  const binary = new Uint8Array(w * h); // 1 = dark, 0 = light
+  const binary = new Uint8Array(w * h);
 
   for (let y = 0; y < h; y++) {
     const y0 = Math.max(0, y - radius);
@@ -134,7 +119,6 @@ function adaptiveBinarize(gray: Uint8Array, w: number, h: number): Uint8Array {
         integral[(y1 + 1) * (w + 1) + x0] +
         integral[y0 * (w + 1) + x0];
       const mean = sum / count;
-      // Pixel is dark if noticeably darker than local neighborhood (and not bright white)
       const v = gray[y * w + x];
       binary[y * w + x] = v < mean - 12 && v < 210 ? 1 : 0;
     }
@@ -142,9 +126,188 @@ function adaptiveBinarize(gray: Uint8Array, w: number, h: number): Uint8Array {
   return binary;
 }
 
+// ---------------------------------------------------------------------------
+// Blob-based QR region detector (works without fiducials, at any zoom/margin)
+// ---------------------------------------------------------------------------
+
+export interface QrRegionBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+function findDenseSquareBlobs(
+  binary: Uint8Array,
+  w: number,
+  h: number,
+  r: number,
+  minDensity: number,
+): QrRegionBox[] {
+  const integral = new Int32Array((w + 1) * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let rowSum = 0;
+    for (let x = 0; x < w; x++) {
+      rowSum += binary[y * w + x];
+      integral[(y + 1) * (w + 1) + (x + 1)] = integral[y * (w + 1) + (x + 1)] + rowSum;
+    }
+  }
+
+  const dense = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - r);
+    const y1 = Math.min(h - 1, y + r);
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - r);
+      const x1 = Math.min(w - 1, x + r);
+      const area = (x1 - x0 + 1) * (y1 - y0 + 1);
+      const sum =
+        integral[(y1 + 1) * (w + 1) + (x1 + 1)] -
+        integral[y0 * (w + 1) + (x1 + 1)] -
+        integral[(y1 + 1) * (w + 1) + x0] +
+        integral[y0 * (w + 1) + x0];
+      if (sum >= area * minDensity) dense[y * w + x] = 1;
+    }
+  }
+
+  const visited = new Uint8Array(w * h);
+  const queueX = new Int32Array(w * h);
+  const queueY = new Int32Array(w * h);
+  const minDim = Math.max(16, Math.round(Math.min(w, h) * 0.045));
+  const maxDim = Math.round(Math.max(w, h) * 0.92);
+  const boxes: QrRegionBox[] = [];
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const startIdx = y * w + x;
+      if (dense[startIdx] !== 1 || visited[startIdx]) continue;
+
+      let head = 0;
+      let tail = 0;
+      visited[startIdx] = 1;
+      queueX[tail] = x;
+      queueY[tail] = y;
+      tail++;
+
+      let minX = x;
+      let maxX = x;
+      let minY = y;
+      let maxY = y;
+      let count = 0;
+
+      while (head < tail) {
+        const cx = queueX[head];
+        const cy = queueY[head];
+        head++;
+        count++;
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy;
+        if (cy > maxY) maxY = cy;
+
+        if (cx + 1 < w) {
+          const ni = cy * w + (cx + 1);
+          if (dense[ni] === 1 && !visited[ni]) { visited[ni] = 1; queueX[tail] = cx + 1; queueY[tail] = cy; tail++; }
+        }
+        if (cx - 1 >= 0) {
+          const ni = cy * w + (cx - 1);
+          if (dense[ni] === 1 && !visited[ni]) { visited[ni] = 1; queueX[tail] = cx - 1; queueY[tail] = cy; tail++; }
+        }
+        if (cy + 1 < h) {
+          const ni = (cy + 1) * w + cx;
+          if (dense[ni] === 1 && !visited[ni]) { visited[ni] = 1; queueX[tail] = cx; queueY[tail] = cy + 1; tail++; }
+        }
+        if (cy - 1 >= 0) {
+          const ni = (cy - 1) * w + cx;
+          if (dense[ni] === 1 && !visited[ni]) { visited[ni] = 1; queueX[tail] = cx; queueY[tail] = cy - 1; tail++; }
+        }
+      }
+
+      const bw = maxX - minX + 1;
+      const bh = maxY - minY + 1;
+      if (bw < minDim || bh < minDim || bw > maxDim || bh > maxDim) continue;
+      const aspect = bw / bh;
+      const fill = count / (bw * bh);
+      if (aspect >= 0.62 && aspect <= 1.62 && fill >= 0.4) {
+        boxes.push({ x: minX, y: minY, width: bw, height: bh });
+      }
+    }
+  }
+  return boxes;
+}
+
+function boxIoU(a: QrRegionBox, b: QrRegionBox): number {
+  const ix0 = Math.max(a.x, b.x);
+  const iy0 = Math.max(a.y, b.y);
+  const ix1 = Math.min(a.x + a.width, b.x + b.width);
+  const iy1 = Math.min(a.y + a.height, b.y + b.height);
+  const iw = Math.max(0, ix1 - ix0);
+  const ih = Math.max(0, iy1 - iy0);
+  const inter = iw * ih;
+  if (inter === 0) return 0;
+  return inter / (a.width * a.height + b.width * b.height - inter);
+}
+
+/**
+ * Locates individual square QR-like dense ink regions in an arbitrary photo
+ * or camera frame (independent of page margins, desk borders, tilt, or zoom),
+ * returning padded full-resolution crop rectangles suitable for single-symbol
+ * jsQR decoding.
+ */
+export function detectQrRegions(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  maxRegions = 90,
+): QrRegionBox[] {
+  if (width < 60 || height < 60) return [];
+  const { gray, w, h, scale } = downsampleGray(rgba, width, height, 600);
+  const binary = adaptiveBinarize(gray, w, h);
+
+  // Two passes: r=2 keeps densely packed full-page QR grids separate;
+  // r=5 merges larger zoomed-in QR modules cleanly for close-up camera shots.
+  const raw = [
+    ...findDenseSquareBlobs(binary, w, h, 2, 0.25),
+    ...findDenseSquareBlobs(binary, w, h, 5, 0.22),
+  ];
+
+  // Deduplicate overlapping boxes (prefer slightly tighter r=2 boxes first)
+  const deduped: QrRegionBox[] = [];
+  for (const box of raw) {
+    if (deduped.some((existing) => boxIoU(existing, box) > 0.45)) continue;
+    deduped.push(box);
+  }
+
+  // Convert back to full-res coordinates with a quiet-zone margin (~14% on each side)
+  const full: QrRegionBox[] = [];
+  for (const b of deduped.slice(0, maxRegions)) {
+    const padX = b.width * 0.14;
+    const padY = b.height * 0.14;
+    const x0 = Math.max(0, Math.floor((b.x - padX) / scale));
+    const y0 = Math.max(0, Math.floor((b.y - padY) / scale));
+    const x1 = Math.min(width, Math.ceil((b.x + b.width + padX) / scale));
+    const y1 = Math.min(height, Math.ceil((b.y + b.height + padY) / scale));
+    if (x1 - x0 >= 25 && y1 - y0 >= 25) {
+      full.push({ x: x0, y: y0, width: x1 - x0, height: y1 - y0 });
+    }
+  }
+  return full;
+}
+
+// ---------------------------------------------------------------------------
+// Corner Fiducial Detection
+// ---------------------------------------------------------------------------
+
+interface Candidate {
+  x: number;
+  y: number;
+  size: number;
+  hits: number;
+}
+
 function isFinderRatio(r0: number, r1: number, r2: number, r3: number, r4: number): boolean {
   const total = r0 + r1 + r2 + r3 + r4;
-  if (total < 14) return false;
+  if (total < 10) return false;
   const u = total / 7;
   const maxVar = u * 0.6;
   return (
@@ -156,7 +319,6 @@ function isFinderRatio(r0: number, r1: number, r2: number, r3: number, r4: numbe
   );
 }
 
-/** Checks for a vertical 1:1:3:1:1 run centered around (cx, startY). */
 function crossCheckVertical(
   binary: Uint8Array,
   w: number,
@@ -167,7 +329,6 @@ function crossCheckVertical(
 ): { cy: number; total: number } | null {
   if (cx < 0 || cx >= w || startY < 0 || startY >= h || binary[startY * w + cx] !== 1) return null;
 
-  // Walk up from center black bar
   let y = startY;
   let r2Up = 0;
   while (y >= 0 && binary[y * w + cx] === 1) { r2Up++; y--; }
@@ -177,7 +338,6 @@ function crossCheckVertical(
   while (y >= 0 && binary[y * w + cx] === 1) { r0++; y--; }
   if (r0 === 0 || r1 === 0) return null;
 
-  // Walk down from center black bar
   y = startY + 1;
   let r2Down = 0;
   while (y < h && binary[y * w + cx] === 1) { r2Down++; y++; }
@@ -210,7 +370,6 @@ function dist(a: Point, b: Point): number {
   return Math.hypot(a.x - b.x, a.y - b.y);
 }
 
-/** Orders 4 points clockwise around their centroid. */
 function orderClockwise(pts: Point[]): Point[] {
   const cx = (pts[0].x + pts[1].x + pts[2].x + pts[3].x) / 4;
   const cy = (pts[0].y + pts[1].y + pts[2].y + pts[3].y) / 4;
@@ -232,7 +391,121 @@ function isStrictlyConvex(ordered: Point[]): boolean {
   return true;
 }
 
-/** Samples average grayscale brightness (0..255) in a small 3x3 neighborhood at (x, y). */
+function pixelGray(rgba: Uint8ClampedArray, width: number, x: number, y: number): number {
+  const idx = (y * width + x) * 4;
+  return (rgba[idx] * 77 + rgba[idx + 1] * 150 + rgba[idx + 2] * 29) >> 8;
+}
+
+function refineFiducialCenter(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  est: Point,
+  estSizePx: number,
+): Point {
+  const ix = Math.round(est.x);
+  const iy = Math.round(est.y);
+  const sampleR = Math.max(6, Math.round(estSizePx * 0.45));
+  if (ix - sampleR < 0 || iy - sampleR < 0 || ix + sampleR >= width || iy + sampleR >= height) {
+    return est;
+  }
+
+  let minG = 255;
+  let maxG = 0;
+  const stride = Math.max(1, Math.floor(sampleR / 16));
+  for (let y = iy - sampleR; y <= iy + sampleR; y += stride) {
+    for (let x = ix - sampleR; x <= ix + sampleR; x += stride) {
+      const g = pixelGray(rgba, width, x, y);
+      if (g < minG) minG = g;
+      if (g > maxG) maxG = g;
+    }
+  }
+  if (maxG - minG < 30) return est;
+  const thresh = (minG + maxG) / 2;
+
+  let seedX = ix;
+  let seedY = iy;
+  if (pixelGray(rgba, width, seedX, seedY) >= thresh) {
+    const searchR = Math.max(3, Math.round(estSizePx * 0.15));
+    let found = false;
+    for (let r = 1; r <= searchR && !found; r++) {
+      for (let dy = -r; dy <= r && !found; dy++) {
+        for (let dx = -r; dx <= r && !found; dx++) {
+          const px = ix + dx;
+          const py = iy + dy;
+          if (px >= 0 && px < width && py >= 0 && py < height && pixelGray(rgba, width, px, py) < thresh) {
+            seedX = px;
+            seedY = py;
+            found = true;
+          }
+        }
+      }
+    }
+    if (!found) return est;
+  }
+
+  const boxR = Math.max(5, Math.round(estSizePx * 0.36));
+  const boxW = boxR * 2 + 1;
+  const x0 = seedX - boxR;
+  const y0 = seedY - boxR;
+  if (x0 < 0 || y0 < 0 || x0 + boxW > width || y0 + boxW > height) return est;
+
+  const visited = new Uint8Array(boxW * boxW);
+  const queueX = new Int32Array(boxW * boxW);
+  const queueY = new Int32Array(boxW * boxW);
+  let head = 0;
+  let tail = 0;
+  visited[boxR * boxW + boxR] = 1;
+  queueX[tail] = seedX;
+  queueY[tail] = seedY;
+  tail++;
+
+  let sumX = 0;
+  let sumY = 0;
+  let count = 0;
+
+  while (head < tail) {
+    const px = queueX[head];
+    const py = queueY[head];
+    head++;
+
+    const lx = px - x0;
+    const ly = py - y0;
+    if (lx === 0 || ly === 0 || lx === boxW - 1 || ly === boxW - 1) {
+      return est;
+    }
+
+    sumX += px + 0.5;
+    sumY += py + 0.5;
+    count++;
+
+    const neighbors: [number, number][] = [
+      [px + 1, py],
+      [px - 1, py],
+      [px, py + 1],
+      [px, py - 1],
+    ];
+    for (const [nx, ny] of neighbors) {
+      const nlx = nx - x0;
+      const nly = ny - y0;
+      const vIdx = nly * boxW + nlx;
+      if (visited[vIdx]) continue;
+      visited[vIdx] = 1;
+      if (pixelGray(rgba, width, nx, ny) < thresh) {
+        queueX[tail] = nx;
+        queueY[tail] = ny;
+        tail++;
+      }
+    }
+  }
+
+  if (count < 4) return est;
+  const rx = sumX / count;
+  const ry = sumY / count;
+  if (Math.hypot(rx - est.x, ry - est.y) > estSizePx * 0.3) return est;
+  return { x: rx, y: ry };
+}
+
 function sampleGray(rgba: Uint8ClampedArray, width: number, height: number, x: number, y: number): number {
   const ix = Math.round(x);
   const iy = Math.round(y);
@@ -243,8 +516,7 @@ function sampleGray(rgba: Uint8ClampedArray, width: number, height: number, x: n
       const px = ix + dx;
       const py = iy + dy;
       if (px < 0 || px >= width || py < 0 || py >= height) continue;
-      const idx = (py * width + px) * 4;
-      sum += (rgba[idx] * 77 + rgba[idx + 1] * 150 + rgba[idx + 2] * 29) >> 8;
+      sum += pixelGray(rgba, width, px, py);
       n++;
     }
   }
@@ -253,12 +525,12 @@ function sampleGray(rgba: Uint8ClampedArray, width: number, height: number, x: n
 
 /**
  * Picks which of the 4 clockwise corners is Top-Left by checking the
- * orientation dot position directly below each candidate top-left corner.
+ * orientation dot directly to the right of each candidate top-left corner.
  */
 function orientQuad(ordered: Point[], rgba: Uint8ClampedArray, width: number, height: number): Quad {
-  // Normalized vertical offset from top-left fiducial center (8.5mm) to dot center (15.0mm)
-  // over a typical page span (~262mm - 280mm) is roughly 0.024 of the fiducial-box height.
-  const dotV = (ORIENTATION_DOT_Y_MM - FIDUCIAL_INSET_MM) / 268;
+  // Normalized horizontal offset from top-left fiducial center (13.5mm) to dot center (20.5mm)
+  // over Letter/A4 fiducial span (183mm..189mm) is ~0.0376.
+  const dotU = (ORIENTATION_DOT_X_MM - FIDUCIAL_INSET_MM) / 186;
 
   let bestRot = 0;
   let bestScore = -Infinity;
@@ -272,10 +544,10 @@ function orientQuad(ordered: Point[], rgba: Uint8ClampedArray, width: number, he
     };
     try {
       const h = unitSquareToQuad(candidate);
-      const pDot = h.map(0, dotV);
-      const pOther1 = h.map(1, dotV);
-      const pOther2 = h.map(0, 1 - dotV);
-      const pOther3 = h.map(1, 1 - dotV);
+      const pDot = h.map(dotU, 0);
+      const pOther1 = h.map(1 - dotU, 0);
+      const pOther2 = h.map(dotU, 1);
+      const pOther3 = h.map(1 - dotU, 1);
 
       const dotLum = sampleGray(rgba, width, height, pDot.x, pDot.y);
       const othersAvg =
@@ -294,8 +566,6 @@ function orientQuad(ordered: Point[], rgba: Uint8ClampedArray, width: number, he
     }
   }
 
-  // If the orientation dot contrast is strong (> 35 gray levels), trust it;
-  // otherwise fall back to the corner closest to the image's top-left (0, 0).
   if (bestScore > 35) {
     return {
       topLeft: ordered[bestRot],
@@ -323,9 +593,9 @@ function orientQuad(ordered: Point[], rgba: Uint8ClampedArray, width: number, he
 }
 
 /**
- * Detects the 4 corner fiducial centers in an image.
- * Returns null if fewer than 4 valid page fiducials are found (e.g. legacy
- * pages without fiducials, or close-up photos that crop out corners).
+ * Detects the 4 corner fiducial centers in an image (refined to sub-pixel
+ * accuracy in full resolution). Returns null if fewer than 4 valid page
+ * fiducials are found.
  */
 export function findFiducials(rgba: Uint8ClampedArray, width: number, height: number): Quad | null {
   if (width < 200 || height < 200) return null;
@@ -338,7 +608,7 @@ export function findFiducials(rgba: Uint8ClampedArray, width: number, height: nu
 
   for (let y = 0; y < h; y += stepY) {
     const runs: number[] = [0, 0, 0, 0, 0];
-    let state = 0; // 0:B, 1:W, 2:B, 3:W, 4:B
+    let state = 0;
 
     for (let x = 0; x < w; x++) {
       const dark = binary[y * w + x] === 1;
@@ -371,7 +641,6 @@ export function findFiducials(rgba: Uint8ClampedArray, width: number, height: nu
                 }
               }
             }
-            // Shift pattern left by 2 runs
             runs[0] = runs[2];
             runs[1] = runs[3];
             runs[2] = runs[4];
@@ -389,35 +658,35 @@ export function findFiducials(rgba: Uint8ClampedArray, width: number, height: nu
     }
   }
 
-  // Filter out weak single-hit noise and keep candidates near the largest target size
-  // (page fiducials are 7mm, ~2x-5x larger than any QR tile's finder patterns).
-  const strong = candidates.filter((c) => c.hits >= 2);
-  if (strong.length < 4) return null;
+  // Filter to plausible physical fiducial sizes (prevents a large background
+  // pattern on a desk/couch from poisoning maxSize and hiding the real corners).
+  const minDim = Math.min(w, h);
+  const plausible = candidates
+    .filter((c) => c.hits >= 2 && c.size >= minDim * 0.012 && c.size <= minDim * 0.12)
+    .sort((a, b) => b.size - a.size)
+    .slice(0, 20);
+  if (plausible.length < 4) return null;
 
-  strong.sort((a, b) => b.size - a.size);
-  const maxSize = strong[0].size;
-  const top = strong.filter((c) => c.size >= maxSize * 0.5).slice(0, 12);
-  if (top.length < 4) return null;
-
-  // Pick the 4 candidates forming the largest convex quad whose fiducial-size-to-span
-  // ratio matches our 7mm page fiducials (rejects legacy pages whose only finders are QR tiles).
-  let bestQuad: Point[] | null = null;
+  let bestGroup: Candidate[] | null = null;
   let bestArea = 0;
   const imgArea = w * h;
 
-  for (let i = 0; i < top.length; i++) {
-    for (let j = i + 1; j < top.length; j++) {
-      for (let k = j + 1; k < top.length; k++) {
-        for (let l = k + 1; l < top.length; l++) {
-          const group = [top[i], top[j], top[k], top[l]];
+  for (let i = 0; i < plausible.length; i++) {
+    for (let j = i + 1; j < plausible.length; j++) {
+      for (let k = j + 1; k < plausible.length; k++) {
+        for (let l = k + 1; l < plausible.length; l++) {
+          const group = [plausible[i], plausible[j], plausible[k], plausible[l]];
+          const minS = Math.min(group[0].size, group[1].size, group[2].size, group[3].size);
+          const maxS = Math.max(group[0].size, group[1].size, group[2].size, group[3].size);
+          if (maxS > minS * 1.8) continue;
+
           const ordered = orderClockwise(group);
           if (!isStrictlyConvex(ordered)) continue;
 
           const area = quadArea(ordered);
-          if (area < imgArea * 0.12 || area <= bestArea) continue;
+          if (area < imgArea * 0.1 || area <= bestArea) continue;
 
-          // Physical ratio check: 7mm fiducial / ~195mm short-edge span ≈ 0.036.
-          // QR tile finders are <= 3.6mm (ratio <= 0.019), so 0.024..0.058 cleanly separates them.
+          // Physical ratio check: 7mm fiducial / ~186mm short-edge span ≈ 0.0376.
           const edges = [
             dist(ordered[0], ordered[1]),
             dist(ordered[1], ordered[2]),
@@ -427,19 +696,23 @@ export function findFiducials(rgba: Uint8ClampedArray, width: number, height: nu
           const shortSpan = Math.min((edges[0] + edges[2]) / 2, (edges[1] + edges[3]) / 2);
           const avgSize = (group[0].size + group[1].size + group[2].size + group[3].size) / 4;
           const ratio = avgSize / shortSpan;
-          if (ratio < 0.024 || ratio > 0.058) continue;
+          if (ratio < 0.024 || ratio > 0.062) continue;
 
           bestArea = area;
-          bestQuad = ordered;
+          bestGroup = group;
         }
       }
     }
   }
 
-  if (!bestQuad) return null;
+  if (!bestGroup) return null;
 
-  // Scale back to full-resolution coordinates
-  const fullPts = bestQuad.map((p) => ({ x: p.x / scale, y: p.y / scale }));
+  const avgFullSize =
+    ((bestGroup[0].size + bestGroup[1].size + bestGroup[2].size + bestGroup[3].size) / 4) / scale;
+  const ordered = orderClockwise(bestGroup);
+  const fullPts = ordered.map((p) =>
+    refineFiducialCenter(rgba, width, height, { x: p.x / scale, y: p.y / scale }, avgFullSize),
+  );
   return orientQuad(fullPts, rgba, width, height);
 }
 
@@ -454,22 +727,17 @@ export interface RectifiedImage {
   quad: Quad;
 }
 
-/**
- * Warps a skewed/rotated photo back into a flat, upright page image using
- * the 4 detected corner fiducials and bilinear interpolation.
- */
 export function rectifyPage(
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
   quad: Quad,
   page: PageSizeMm,
-  maxWidthPx = 2400,
+  maxWidthPx = 5100,
 ): RectifiedImage {
   const spanWidthMm = page.widthMm - 2 * FIDUCIAL_INSET_MM;
   const spanHeightMm = page.heightMm - 2 * FIDUCIAL_INSET_MM;
 
-  // Match output resolution to the captured photo's actual pixel density along the page
   const avgHorizPx = (dist(quad.topLeft, quad.topRight) + dist(quad.bottomLeft, quad.bottomRight)) / 2;
   const estPxPerMm = avgHorizPx / spanWidthMm;
   const outWidth = Math.max(600, Math.min(maxWidthPx, Math.round(page.widthMm * estPxPerMm)));
@@ -491,7 +759,6 @@ export function rectifyPage(
       const y0 = Math.floor(src.y);
 
       if (x0 < 0 || y0 < 0 || x0 + 1 >= width || y0 + 1 >= height) {
-        // Fill out-of-bounds margin pixels with white
         out[outIdx] = 255;
         out[outIdx + 1] = 255;
         out[outIdx + 2] = 255;

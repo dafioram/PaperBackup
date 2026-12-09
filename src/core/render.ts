@@ -10,8 +10,6 @@ import { LAYOUT, computeGridLayout } from "./density";
 import { qrModuleCount } from "./qrCapacity";
 import { drawFiducials } from "./fiducials";
 
-// Minimal structural type so this file doesn't depend on lib.dom (keeps it
-// usable from node-canvas, whose context isn't literally a DOM CanvasRenderingContext2D).
 export interface Canvas2DLike {
   fillStyle: string;
   strokeStyle: string;
@@ -41,15 +39,9 @@ export function mmToPx(mm: number, dpi: number): number {
   return Math.round((mm * dpi) / 25.4);
 }
 
-/** Horizontal inset for header/footer text so it stays clear of the corner fiducials. */
-const HEADER_FOOTER_INSET_MM = 16;
+/** Horizontal inset for header/footer text so it stays clear of the 13.5mm corner fiducials + orientation dot. */
+const HEADER_FOOTER_INSET_MM = 25;
 
-/**
- * Draws one full page: four corner fiducials (for automatic perspective
- * rectification), header strip, a grid of QR tiles (each tile's bytes =
- * packed header + shard payload), and a footer strip with a physical-scale
- * calibration ruler. `tiles` must have length <= tilesPerPage.
- */
 export function renderPage(
   ctx: Canvas2DLike,
   tiles: TilePlan[],
@@ -61,7 +53,6 @@ export function renderPage(
   const pageWidthPx = mmToPx(page.widthMm, dpi);
   const pageHeightPx = mmToPx(page.heightMm, dpi);
 
-  // background
   ctx.fillStyle = "#ffffff";
   ctx.fillRect(0, 0, pageWidthPx, pageHeightPx);
   ctx.fillStyle = "#000000";
@@ -122,7 +113,7 @@ function drawGrid(
   const cellPadding = Math.floor((cellPx - qrPx) / 2);
 
   tiles.forEach((tile, index) => {
-    if (index >= grid.tilesPerPage) return; // caller error guard - never draw off-grid
+    if (index >= grid.tilesPerPage) return;
     const col = index % grid.cols;
     const row = Math.floor(index / grid.cols);
     const cellX = gridOriginX + col * cellPx;

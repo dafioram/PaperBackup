@@ -1,9 +1,12 @@
 import { DecodeSession, finishDecode, HashMismatchError, type DiagnosticsReport, type TileVisual } from "../core/decode";
-import { analyzeCalibrationImage, type CalibrationReport } from "../core/calibration";
+import { CalibrationSession, CALIBRATION_ROWS, CALIBRATION_COLS, type CalibrationReport } from "../core/calibration";
+import { detectQrRegions } from "../core/fiducials";
 import { WrongPassphraseError } from "../core/crypto";
 import { unitSquareToQuad } from "../core/homography";
 import { ContentType, InvalidEnvelopeError } from "../core/envelope";
 import { bytesToHex, bytesToBase64 } from "../core/binaryEncodings";
+
+const TOTAL_CALIBRATION_TILES = CALIBRATION_ROWS.length * CALIBRATION_COLS;
 
 export function renderDecodeView(container: HTMLElement): void {
   container.innerHTML = `
@@ -21,9 +24,10 @@ export function renderDecodeView(container: HTMLElement): void {
       <div id="dec-camera-wrap" hidden>
         <div class="camera-panel">
           <video id="dec-video" autoplay playsinline muted></video>
-          <div class="camera-overlay" id="dec-camera-overlay">Point the camera at a page&hellip;</div>
+          <div class="camera-overlay" id="dec-camera-overlay">Starting camera&hellip;</div>
         </div>
         <div class="button-row" style="margin-top:0.6rem;">
+          <button class="secondary" id="dec-camera-snap">Snap frame now</button>
           <button class="secondary" id="dec-camera-stop">Stop camera</button>
         </div>
       </div>
@@ -50,6 +54,7 @@ export function renderDecodeView(container: HTMLElement): void {
   const cameraWrap = container.querySelector<HTMLDivElement>("#dec-camera-wrap")!;
   const video = container.querySelector<HTMLVideoElement>("#dec-video")!;
   const cameraOverlay = container.querySelector<HTMLDivElement>("#dec-camera-overlay")!;
+  const cameraSnapBtn = container.querySelector<HTMLButtonElement>("#dec-camera-snap")!;
   const cameraStopBtn = container.querySelector<HTMLButtonElement>("#dec-camera-stop")!;
   const passphraseInput = container.querySelector<HTMLInputElement>("#dec-passphrase")!;
   const decodeBtn = container.querySelector<HTMLButtonElement>("#dec-decode")!;
@@ -60,30 +65,50 @@ export function renderDecodeView(container: HTMLElement): void {
   const resultEl = container.querySelector<HTMLDivElement>("#dec-result")!;
 
   let session = new DecodeSession();
-  let lastCalibration: CalibrationReport | null = null;
+  let calSession = new CalibrationSession();
   let cameraStream: MediaStream | null = null;
-  let cameraLoopHandle: ReturnType<typeof setInterval> | null = null;
+  let cameraTimer: ReturnType<typeof setTimeout> | null = null;
+  let framesScanned = 0;
+  let lastRegionsSeen = 0;
   const scratchCanvas = document.createElement("canvas");
 
   function resetAll(): void {
     session = new DecodeSession();
-    lastCalibration = null;
+    calSession = new CalibrationSession();
+    framesScanned = 0;
+    lastRegionsSeen = 0;
     filesInput.value = "";
     passphraseInput.value = "";
     progressEl.innerHTML = "";
     statusEl.innerHTML = "";
     diagnosticsEl.innerHTML = "";
     resultEl.innerHTML = "";
-    stopCamera();
+    void stopCamera();
   }
   resetBtn.addEventListener("click", resetAll);
 
   function renderProgress(): void {
     const p = session.progress();
+    const resTag = video.videoWidth && video.videoHeight ? ` (${video.videoWidth}×${video.videoHeight})` : "";
+    const calReport = calSession.getReport();
+
     if (p.status === "empty") {
       progressEl.innerHTML = "";
+      if (calReport) {
+        renderCalibrationPanel(diagnosticsEl, calReport);
+        cameraOverlay.textContent = `Density test: ${calReport.totalDecoded}/${TOTAL_CALIBRATION_TILES} tiles verified — pan over remaining rows or tap Stop camera`;
+        return;
+      }
+      const foreign = session.getIgnoredForeignTileCount();
+      if (foreign > 0) {
+        cameraOverlay.textContent = `Saw ${foreign} tile(s) from another document — click "Start over" to reset.`;
+      } else {
+        const regNote = lastRegionsSeen > 0 ? `, ${lastRegionsSeen} QR region(s) spotted` : "";
+        cameraOverlay.textContent = `Scanning${resTag}, frame ${framesScanned}${regNote} — hold steady ~20–30cm from 2–6 tiles…`;
+      }
       return;
     }
+
     const pct = p.blocksTotal > 0 ? Math.round((p.blocksComplete / p.blocksTotal) * 100) : 0;
     const ready = p.blocksComplete === p.blocksTotal;
     const diag = session.getDiagnostics();
@@ -100,17 +125,25 @@ export function renderDecodeView(container: HTMLElement): void {
     if (ready) {
       cameraOverlay.textContent = "Enough tiles captured - decoding\u2026";
     } else {
-      cameraOverlay.textContent = `${p.tilesCollected} tiles read, ${p.blocksTotal - p.blocksComplete} block(s) still needed`;
+      cameraOverlay.textContent = `${p.tilesCollected} tiles read, ${p.blocksTotal - p.blocksComplete} block(s) still needed — pan slowly across unread tiles`;
     }
   }
 
-  function feedPixels(data: Uint8ClampedArray, width: number, height: number, allowCalibration: boolean): number {
-    const added = session.addImage(data, width, height);
-    if (allowCalibration && session.progress().status === "empty") {
-      const cal = analyzeCalibrationImage(data, width, height);
-      if (cal && (!lastCalibration || cal.totalDecoded > lastCalibration.totalDecoded)) {
-        lastCalibration = cal;
-      }
+  function feedPixels(
+    data: Uint8ClampedArray,
+    width: number,
+    height: number,
+    isCamera: boolean,
+  ): number {
+    if (isCamera) {
+      lastRegionsSeen = detectQrRegions(data, width, height, 40).length;
+    }
+    const added = isCamera
+      ? session.addCameraFrame(data, width, height)
+      : session.addImage(data, width, height);
+
+    if (session.progress().status === "empty") {
+      calSession.addImage(data, width, height, isCamera);
     }
     return added;
   }
@@ -119,38 +152,38 @@ export function renderDecodeView(container: HTMLElement): void {
     source: CanvasImageSource,
     width: number,
     height: number,
-    allowCalibration = false,
+    isCamera: boolean,
   ): Promise<number> {
     scratchCanvas.width = width;
     scratchCanvas.height = height;
     const ctx = scratchCanvas.getContext("2d")!;
     ctx.drawImage(source, 0, 0, width, height);
     const imageData = ctx.getImageData(0, 0, width, height);
-    return feedPixels(imageData.data, width, height, allowCalibration);
+    return feedPixels(imageData.data, width, height, isCamera);
   }
 
   async function handleFiles(files: FileList): Promise<void> {
-    lastCalibration = null;
     for (const file of Array.from(files)) {
       if (file.type === "application/pdf") {
         const { rasterizePdf } = await import("../core/pdfImport");
         const buf = await file.arrayBuffer();
         const pages = await rasterizePdf(buf);
         for (const p of pages) {
-          feedPixels(p.data, p.width, p.height, true);
+          feedPixels(p.data, p.width, p.height, false);
         }
       } else {
         const bitmap = await createImageBitmap(file);
-        await feedImageElement(bitmap, bitmap.width, bitmap.height, true);
+        await feedImageElement(bitmap, bitmap.width, bitmap.height, false);
         bitmap.close();
       }
     }
 
-    if (session.progress().status === "empty" && lastCalibration) {
+    const calReport = calSession.getReport();
+    if (session.progress().status === "empty" && calReport) {
       progressEl.innerHTML = "";
       statusEl.innerHTML = "";
       resultEl.innerHTML = "";
-      renderCalibrationPanel(diagnosticsEl, lastCalibration);
+      renderCalibrationPanel(diagnosticsEl, calReport);
     } else {
       diagnosticsEl.innerHTML = "";
       renderProgress();
@@ -158,9 +191,9 @@ export function renderDecodeView(container: HTMLElement): void {
   }
 
   async function stopCamera(): Promise<void> {
-    if (cameraLoopHandle) {
-      clearInterval(cameraLoopHandle);
-      cameraLoopHandle = null;
+    if (cameraTimer) {
+      clearTimeout(cameraTimer);
+      cameraTimer = null;
     }
     if (cameraStream) {
       cameraStream.getTracks().forEach((t) => t.stop());
@@ -170,27 +203,54 @@ export function renderDecodeView(container: HTMLElement): void {
     cameraToggleBtn.textContent = "Use camera instead";
   }
 
+  async function processOneCameraFrame(): Promise<boolean> {
+    if (!video.videoWidth || !video.videoHeight) return false;
+    framesScanned++;
+    await feedImageElement(video, video.videoWidth, video.videoHeight, true);
+    renderProgress();
+
+    if (session.isReadyToReconstruct()) {
+      await stopCamera();
+      void runDecode();
+      return true;
+    }
+    if (session.progress().status === "empty" && calSession.getTotalDecoded() >= TOTAL_CALIBRATION_TILES) {
+      await stopCamera();
+      const report = calSession.getReport();
+      if (report) renderCalibrationPanel(diagnosticsEl, report);
+      return true;
+    }
+    return false;
+  }
+
   async function startCamera(): Promise<void> {
     try {
-      cameraStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+      cameraStream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: "environment" },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+        },
+      });
     } catch {
       statusEl.innerHTML = `<div class="status-box error">Couldn't access the camera. You can still upload a photo or PDF above.</div>`;
       return;
     }
+    framesScanned = 0;
+    lastRegionsSeen = 0;
     video.srcObject = cameraStream;
     cameraWrap.hidden = false;
     cameraToggleBtn.textContent = "Hide camera";
+    cameraOverlay.textContent = "Warming up camera\u2026";
 
-    cameraLoopHandle = setInterval(async () => {
-      if (!video.videoWidth || !video.videoHeight) return;
-      if (session.isReadyToReconstruct()) return;
-      await feedImageElement(video, video.videoWidth, video.videoHeight, false);
-      renderProgress();
-      if (session.isReadyToReconstruct()) {
-        await stopCamera();
-        void runDecode();
+    const tick = async () => {
+      if (!cameraStream) return;
+      const done = await processOneCameraFrame();
+      if (!done && cameraStream) {
+        cameraTimer = setTimeout(() => void tick(), 350);
       }
-    }, 600);
+    };
+    cameraTimer = setTimeout(() => void tick(), 400);
   }
 
   cameraToggleBtn.addEventListener("click", () => {
@@ -200,6 +260,9 @@ export function renderDecodeView(container: HTMLElement): void {
       void startCamera();
     }
   });
+  cameraSnapBtn.addEventListener("click", () => {
+    void processOneCameraFrame();
+  });
   cameraStopBtn.addEventListener("click", () => void stopCamera());
 
   filesInput.addEventListener("change", () => {
@@ -207,7 +270,7 @@ export function renderDecodeView(container: HTMLElement): void {
       statusEl.innerHTML = `<div class="status-box">Reading ${filesInput.files.length} file(s)\u2026</div>`;
       handleFiles(filesInput.files)
         .then(() => {
-          if (!lastCalibration) statusEl.innerHTML = "";
+          if (!calSession.getReport()) statusEl.innerHTML = "";
         })
         .catch((err) => {
           statusEl.innerHTML = `<div class="status-box error">Couldn't read one of those files: ${escapeHtml(String(err))}</div>`;
@@ -219,8 +282,9 @@ export function renderDecodeView(container: HTMLElement): void {
     resultEl.innerHTML = "";
     diagnosticsEl.innerHTML = "";
 
-    if (session.progress().status === "empty" && lastCalibration) {
-      renderCalibrationPanel(diagnosticsEl, lastCalibration);
+    const calReport = calSession.getReport();
+    if (session.progress().status === "empty" && calReport) {
+      renderCalibrationPanel(diagnosticsEl, calReport);
       return;
     }
 

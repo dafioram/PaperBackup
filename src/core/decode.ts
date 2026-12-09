@@ -1,17 +1,12 @@
 // Decode-side orchestration.
 //
-// Locating tiles in an image happens three ways, combined:
-//
-//  1. Fiducial perspective rectification: if the 4 corner fiducial targets
-//     are visible, warp the skewed/rotated photo back into a flat, upright
-//     page and slice it with the exact known grid.
-//
-//  2. Direct known-grid slicing: for flat, page-filling images (direct PNGs,
-//     PDF renders, flatbed scans, or legacy pages printed without fiducials),
-//     try all 6 known layouts (3 density profiles x 2 page sizes) directly.
-//
-//  3. Sparse fallback: for close-up live-scan frames that only show a handful
-//     of tiles, fall through to qrTile's blank-and-retry scanner.
+// Locating tiles in an image combines four paths:
+//  1. Direct known-grid slicing (clean exports, PDF renders, flat scans).
+//  2. Corner-fiducial perspective rectification (tilted/rotated whole pages).
+//  3. Blob-based QR region detection (`detectQrRegions`): isolates individual
+//     square QR tiles regardless of desk borders, clipped fiducials, tilt, or
+//     camera zoom level, bypassing jsQR's multi-symbol blind spot.
+//  4. Sparse fallback (`scanAllQrCodes`) for single-tile close-ups.
 
 import jsQR from "jsqr";
 import { scanAllQrCodes, cropRgba } from "./qrTile";
@@ -21,7 +16,7 @@ import { decryptWithPassphrase, sha256, WrongPassphraseError } from "./crypto";
 import { computeErrorMap, type ErrorMapResult, type ModulePosition } from "./errorMap";
 import { unpackEnvelope, Compression, type ContentTypeValue } from "./envelope";
 import { inflateBytes } from "./compress";
-import { findFiducials, rectifyPage } from "./fiducials";
+import { findFiducials, rectifyPage, detectQrRegions } from "./fiducials";
 import type { Quad } from "./homography";
 import type { QrEccLevel } from "./qrCapacity";
 import type { TileHeader, PageSizeMm } from "./types";
@@ -166,40 +161,40 @@ export function locateTilesByKnownGrid(rgba: Uint8ClampedArray, width: number, h
   return best;
 }
 
-/**
- * Tries fiducial perspective rectification (if 4 corner fiducials are found),
- * direct known-grid slicing, and sparse scanning, then merges all unique tiles.
- */
-export function locateAllTiles(rgba: Uint8ClampedArray, width: number, height: number): LocatedTile[] {
-  const directGridTiles = locateTilesByKnownGrid(rgba, width, height);
+/** Isolates each QR-like blob in the image and runs jsQR on each crop individually. */
+export function locateTilesByRegions(rgba: Uint8ClampedArray, width: number, height: number): LocatedTile[] {
+  const regions = detectQrRegions(rgba, width, height);
+  const found: LocatedTile[] = [];
+  for (const r of regions) {
+    const crop = cropRgba(rgba, width, height, r.x, r.y, r.width, r.height);
+    if (crop.width < 21 || crop.height < 21) continue;
+    const res = jsQR(crop.data, crop.width, crop.height, { inversionAttempts: "dontInvert" });
+    if (!res) continue;
+    const decodedBytes = new Uint8Array(res.binaryData);
+    const parsed = unpackIfValid(decodedBytes);
+    if (!parsed) continue;
 
-  // If 4 corner fiducials are present, rectify angled/rotated photos into a flat page
-  let rectifiedTiles: LocatedTile[] = [];
-  const quad = findFiducials(rgba, width, height);
-  if (quad) {
-    // Order candidate page sizes by how closely their aspect ratio matches the detected quad
-    const avgW =
-      (Math.hypot(quad.topRight.x - quad.topLeft.x, quad.topRight.y - quad.topLeft.y) +
-        Math.hypot(quad.bottomRight.x - quad.bottomLeft.x, quad.bottomRight.y - quad.bottomLeft.y)) /
-      2;
-    const avgH =
-      (Math.hypot(quad.bottomLeft.x - quad.topLeft.x, quad.bottomLeft.y - quad.topLeft.y) +
-        Math.hypot(quad.bottomRight.x - quad.topRight.x, quad.bottomRight.y - quad.topRight.y)) /
-      2;
-    const quadAspect = avgH > 0 ? avgW / avgH : 0.75;
-    const orderedPages = [...Object.values(PAGE_SIZES)].sort(
-      (a, b) => Math.abs(a.widthMm / a.heightMm - quadAspect) - Math.abs(b.widthMm / b.heightMm - quadAspect),
+    const quad: Quad = {
+      topLeft: res.location.topLeftCorner,
+      topRight: res.location.topRightCorner,
+      bottomRight: res.location.bottomRightCorner,
+      bottomLeft: res.location.bottomLeftCorner,
+    };
+    const diagnostics = tryComputeDiagnostics(
+      crop,
+      quad,
+      decodedBytes,
+      res.version,
+      VERSION_TO_ECC.get(res.version),
+      parsed.header.blockIndex,
+      parsed.header.localShardIndex,
     );
-
-    for (const page of orderedPages) {
-      const rect = rectifyPage(rgba, width, height, quad, page);
-      const found = locateTilesForPage(rect.data, rect.width, rect.height, page);
-      if (found.length > rectifiedTiles.length) rectifiedTiles = found;
-      // If the best-matching page size already decoded a strong batch of tiles, skip the other
-      if (rectifiedTiles.length >= 4) break;
-    }
+    found.push({ ...parsed, ...diagnostics });
   }
+  return found;
+}
 
+function locateSparseInRegion(rgba: Uint8ClampedArray, width: number, height: number): LocatedTile[] {
   const sparse: LocatedTile[] = [];
   for (const scanned of scanAllQrCodes(rgba, width, height)) {
     const parsed = unpackIfValid(scanned.bytes);
@@ -241,13 +236,51 @@ export function locateAllTiles(rgba: Uint8ClampedArray, width: number, height: n
     );
     sparse.push({ ...parsed, ...diagnostics });
   }
+  return sparse;
+}
 
-  // Prefer whichever full-page path found more tiles, then merge any additional tiles from the other paths
-  const primary = rectifiedTiles.length >= directGridTiles.length ? rectifiedTiles : directGridTiles;
-  const secondary = rectifiedTiles.length >= directGridTiles.length ? directGridTiles : rectifiedTiles;
+/**
+ * Tries direct known-grid slicing, fiducial perspective rectification,
+ * region-blob isolation (rescues desk-border/cropped/clipped-fiducial photos),
+ * and sparse scanning, then merges all unique tiles.
+ */
+export function locateAllTiles(rgba: Uint8ClampedArray, width: number, height: number): LocatedTile[] {
+  const directGridTiles = locateTilesByKnownGrid(rgba, width, height);
+
+  let rectifiedTiles: LocatedTile[] = [];
+  const quad = findFiducials(rgba, width, height);
+  if (quad) {
+    const avgW =
+      (Math.hypot(quad.topRight.x - quad.topLeft.x, quad.topRight.y - quad.topLeft.y) +
+        Math.hypot(quad.bottomRight.x - quad.bottomLeft.x, quad.bottomRight.y - quad.bottomLeft.y)) /
+      2;
+    const avgH =
+      (Math.hypot(quad.bottomLeft.x - quad.topLeft.x, quad.bottomLeft.y - quad.topLeft.y) +
+        Math.hypot(quad.bottomRight.x - quad.topRight.x, quad.bottomRight.y - quad.topRight.y)) /
+      2;
+    const quadAspect = avgH > 0 ? avgW / avgH : 0.75;
+    const orderedPages = [...Object.values(PAGE_SIZES)].sort(
+      (a, b) => Math.abs(a.widthMm / a.heightMm - quadAspect) - Math.abs(b.widthMm / b.heightMm - quadAspect),
+    );
+
+    for (const page of orderedPages) {
+      const rect = rectifyPage(rgba, width, height, quad, page);
+      const found = locateTilesForPage(rect.data, rect.width, rect.height, page);
+      if (found.length > rectifiedTiles.length) rectifiedTiles = found;
+      if (rectifiedTiles.length >= 4) break;
+    }
+  }
+
+  // If full-page paths found few/no tiles (e.g. photo with desk border, cropped sheet, or clipped fiducials),
+  // isolate each QR blob directly so jsQR sees one symbol per crop.
+  const bestFullPage = Math.max(directGridTiles.length, rectifiedTiles.length);
+  const regionTiles = bestFullPage < 4 ? locateTilesByRegions(rgba, width, height) : [];
+  const sparse = bestFullPage === 0 && regionTiles.length === 0 ? locateSparseInRegion(rgba, width, height) : [];
 
   const merged = new Map<string, LocatedTile>();
-  for (const t of [...sparse, ...secondary, ...primary]) {
+  const primary = rectifiedTiles.length >= directGridTiles.length ? rectifiedTiles : directGridTiles;
+  const secondary = rectifiedTiles.length >= directGridTiles.length ? directGridTiles : rectifiedTiles;
+  for (const t of [...sparse, ...regionTiles, ...secondary, ...primary]) {
     merged.set(`${t.header.docId}:${t.header.blockIndex}:${t.header.localShardIndex}`, t);
   }
   return [...merged.values()];
@@ -309,6 +342,22 @@ export class DecodeSession {
       if (this.addTile(tile)) added++;
     }
     return added;
+  }
+
+  /**
+   * Live camera frame entry point: runs region-blob isolation + sparse scan
+   * (fast and zoom-independent), plus fiducial rectification if all 4 corners
+   * are in view.
+   */
+  addCameraFrame(rgba: Uint8ClampedArray, width: number, height: number): number {
+    let added = 0;
+    for (const tile of locateTilesByRegions(rgba, width, height)) {
+      if (this.addTile(tile)) added++;
+    }
+    if (added > 0) return added;
+
+    // Fallback to full locateAllTiles (fiducials / known grid / sparse)
+    return this.addImage(rgba, width, height);
   }
 
   private addTile(tile: LocatedTile): boolean {

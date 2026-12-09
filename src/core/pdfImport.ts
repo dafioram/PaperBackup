@@ -15,10 +15,10 @@ export interface RasterizedPage {
 
 /**
  * Rasterizes every page of a PDF at roughly the given target width (in
- * pixels) - high enough to resolve small QR modules without producing an
- * unnecessarily huge canvas for a simple document.
+ * pixels) - 4200px (~500 DPI on US Letter / A4) preserves crisp module
+ * edges even for 600 DPI Archival and calibration PDFs.
  */
-export async function rasterizePdf(fileBytes: ArrayBuffer, targetWidthPx = 2000): Promise<RasterizedPage[]> {
+export async function rasterizePdf(fileBytes: ArrayBuffer, targetWidthPx = 4200): Promise<RasterizedPage[]> {
   const loadingTask = pdfjsLib.getDocument({ data: fileBytes });
   const pdf = await loadingTask.promise;
   const pages: RasterizedPage[] = [];
